@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">VrtFido</string>
+    <string name="credential_provider_label">VrtFido Passkey Provider</string>
+    <string name="service_running">VrtFido is running at %1$s</string>
+    <string name="service_running_silent">VrtFido is running at %1$s — notifications are off, so the ongoing notice is hidden</string>
+    <string name="service_stopped">VrtFido daemon stopped</string>
+    <string name="service_starting">Opening server at %1$s…</string>
+    <string name="service_failed">Could not start the Web Dashboard: %1$s</string>
+    <string name="bind_host">Host (IPv4 to listen on)</string>
+    <string name="bind_port">Port</string>
+    <string name="invalid_bind">Invalid IPv4 host or port (1–65535)</string>
+    <string name="invalid_database">Database must not be empty</string>
+    <string name="notification_running">Serving at %1$s</string>
+    <string name="notification_starting">Opening port %1$s</string>
+    <string name="notification_action_stop">Stop Server</string>
+    <string name="server_stopped_unexpectedly">VrtFido daemon stopped unexpectedly</string>
+    <string name="open_web_ui">Open Web Dashboard (%1$s)</string>
+    <string name="enable_passkey_settings">Android passkey provider settings</string>
+    <string name="status_label">Service status</string>
+    <string name="power_switch">On / off</string>
+    <string name="notification_channel_name">VrtFido background service</string>
+    <string name="notification_title_starting">VrtFido Authenticator is starting</string>
+    <string name="notification_title">VrtFido Authenticator is running</string>
+    <string name="notification_text">Ready to handle passkey requests from Android and the Web CMS</string>
+    <string name="create_entry_description">Save the passkey to VrtFido for %1$s</string>
+    <string name="export_json">Export JSON</string>
+    <string name="import_json">Import JSON</string>
+    <string name="daemon_required">Turn the service on before exporting or importing</string>
+    <string name="export_done">Exported %1$s</string>
+    <string name="export_failed">Export failed: %1$s</string>
+    <string name="import_done">Imported %1$d credentials, %2$d fingerprints, %3$d logs</string>
+    <string name="import_failed">Import failed: %1$s</string>
+    <string name="backup_file_name">VrtFido-backup-%1$s.json</string>
+    <string name="params_title">Daemon parameters (CLI equivalent)</string>
+    <string name="database_label">Database (path or URL, as --database)</string>
+    <string name="database_hint">authenticator.db, postgresql://…, mysql://…, libsql://…, mongodb://…</string>
+    <string name="database_toggle_show">Show database string</string>
+    <string name="database_toggle_hide">Hide database string</string>
+    <string name="db_type_label">DB type (optional, --db-type)</string>
+    <!-- Rows of the DB type dropdown; the first row carries the empty value the daemon
+         auto-detects from the spec, the rest are the literal db-type values. -->
+    <string name="db_type_auto">Auto-detect (SQLite for a file path)</string>
+    <string name="db_type_sqlite">SQLite</string>
+    <string name="db_type_postgresql">PostgreSQL</string>
+    <string name="db_type_mysql">MySQL</string>
+    <string name="db_type_mariadb">MariaDB</string>
+    <string name="db_type_libsql">LibSQL / Turso</string>
+    <string name="db_type_mongodb">MongoDB</string>
+    <string name="db_type_pick">Choose DB type</string>
+    <string name="auth_token_label">Auth token (LibSQL/Turso, --auth-token)</string>
+    <string name="auth_token_hint">leave empty when unused (MongoDB creds live in the URL)</string>
+    <string name="flag_debug">--debug: log packet details</string>
+
+    <!-- Security warning, carried by every UI of the project (dashboard, extension popup, in-page
+         prompt, desktop prompt window). -->
+    <string name="security_warning">⚠️ SECURITY WARNING — THIS APP IS FOR SECURITY PROFESSIONALS ONLY AND IS NOT FOR GENERAL USE. Using it or granting it permissions can get every account it stores stolen, permanently and unrecoverably. Delete it now and move to a trusted password manager. We accept no responsibility if your accounts are stolen.</string>
+
+    <!-- Language switch -->
+    <string name="app_tagline">Virtual Passkey Authenticator</string>
+    <string name="language_en">EN</string>
+    <string name="language_vi">VI</string>
+    <string name="language_label">Language</string>
+    <string name="settings_restored">Settings restored from the database</string>
+    <string name="language_saved">Language saved</string>
+
+    <!-- Passkey prompts -->
+    <string name="auth_title">Passkey sign-in</string>
+    <string name="auth_description">Use your fingerprint, face or screen lock to authenticate</string>
+    <string name="auth_error">Could not create the passkey signature</string>
+    <string name="create_title">Create a passkey for %1$s</string>
+    <string name="create_description">Use your fingerprint, face or screen lock to create the passkey</string>
+    <string name="create_error">Could not create the new passkey</string>
+
+    <!-- Battery optimization & background execution -->
+    <string name="battery_warning_title">Background &amp; battery setup</string>
+    <string name="battery_warning_desc">Android can stop the daemon while the screen is off or the app is minimized. Review the battery and background restrictions here — worth doing right after installing, and whenever the service stops on its own.</string>
+    <string name="battery_settings_btn">Configure Battery &amp; Background Usage</string>
+    <string name="battery_dialog_title">Background Battery Usage</string>
+    <string name="battery_dialog_message">To maintain remote database connectivity when the app is in the background:\n\n1. Exemption from battery optimization (Doze Whitelist).\n2. On Vivo/Xiaomi/Samsung devices: open App Info → Battery → enable \"Allow background battery usage\" (or \"No restrictions\").</string>
+    <string name="battery_action_whitelist">Request Exemption</string>
+    <string name="battery_action_app_settings">Open App Info</string>
+    <string name="battery_status_unrestricted">Battery optimization exemption: granted. Check manufacturer-specific background restrictions separately.</string>
+    <string name="battery_status_restricted">Battery optimization: restricted. Configure background usage to reduce disconnections.</string>
+</resources>

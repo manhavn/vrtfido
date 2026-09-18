@@ -1,0 +1,108 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Network permissions for local Axum server -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Restore a user-enabled service after the first unlock following device reboot. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+    <!-- Foreground Service permissions -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+    <!-- Biometrics & Device Credential Authentication -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+
+    <application
+        android:allowBackup="true"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.Vrtfido"
+        android:usesCleartextTraffic="true">
+
+        <!-- Minimal Main Launcher Activity -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Passkey Authentication Activity (BiometricPrompt) -->
+        <activity
+            android:name=".PasskeyAuthActivity"
+            android:exported="false"
+            android:theme="@style/Theme.Vrtfido.Transparent" />
+
+        <!-- Passkey Creation Activity (BiometricPrompt) -->
+        <activity
+            android:name=".PasskeyCreateActivity"
+            android:exported="false"
+            android:theme="@style/Theme.Vrtfido.Transparent" />
+
+        <!-- Per-app language support (AndroidX AppCompat) for API levels below 33 -->
+        <service
+            android:name="androidx.appcompat.app.AppLocalesMetadataHolderService"
+            android:enabled="false"
+            android:exported="false">
+            <meta-data
+                android:name="autoStoreLocales"
+                android:value="true" />
+        </service>
+
+        <!-- Only post-unlock boot is handled: ServerSettings, SQLite shadow/queue and tokens live
+             in credential-encrypted app storage. Never start the daemon before first unlock. -->
+        <receiver
+            android:name=".BootReceiver"
+            android:enabled="true"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Always-on FIDO2 authenticator daemon. This is a user-enabled, indefinite listener,
+             NOT a bounded file transfer; dataSync FGS would hit Android 15's 6-hour quota.
+             Keep the specialUse reason accurate for app-store review. -->
+        <service
+            android:name=".VrtfidoService"
+            android:enabled="true"
+            android:exported="false"
+            android:stopWithTask="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Virtual FIDO2 Passkey Authenticator background daemon" />
+        </service>
+
+        <!-- System Credential Provider Service (Android 14+) -->
+        <!-- The label/icon here are what the system shows as this provider's name next to a
+             passkey (the same slot where the system password manager appears), so it must not be
+             left to the application label to imply it. -->
+        <service
+            android:name=".VrtfidoCredentialProviderService"
+            android:enabled="true"
+            android:exported="true"
+            android:label="@string/credential_provider_label"
+            android:icon="@mipmap/ic_launcher"
+            android:permission="android.permission.BIND_CREDENTIAL_PROVIDER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.credentials.CredentialProviderService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.credentials.provider"
+                android:resource="@xml/credential_provider_configuration" />
+        </service>
+
+    </application>
+
+</manifest>
