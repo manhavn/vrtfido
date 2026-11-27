@@ -77,6 +77,13 @@ image = { version = "0.25.10", default-features = false, features = ["png"], opt
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 ksni = "0.3.6"
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+keyring = { version = "3.6.3", optional = true, default-features = false, features = [
+    "linux-native-sync-persistent",
+    "crypto-rust",
+    "vendored",
+] }
+
 # Menu-bar (macOS) / notification-area (Windows) icon. Both platforms render the icon
 # inside the prompt-window process, whose winit event loop owns the main thread those
 # APIs require; Linux keeps the daemon-side `ksni` item, which needs no window at all.
@@ -89,11 +96,13 @@ tray-icon = "0.26.1"
 # this unifies with the crate eframe already links rather than adding a second copy.
 [target.'cfg(target_os = "macos")'.dependencies]
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+keyring = { version = "3.6.3", optional = true, default-features = false, features = ["apple-native"] }
 
 # Autostart on Windows is the HKCU "Run" key; on Linux it stays the FreeDesktop
 # `~/.config/autostart` entry and on macOS a per-user LaunchAgent property list.
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56.0"
+keyring = { version = "3.6.3", optional = true, default-features = false, features = ["windows-native"] }
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_System_Diagnostics_ToolHelp",
@@ -101,6 +110,7 @@ windows-sys = { version = "0.61.2", features = [
 ] }
 
 [features]
-default = []
+default = ["secure-keyring"]
+secure-keyring = ["dep:keyring"]
 jni-bridge = ["dep:jni"]
 gui = ["dep:eframe", "dep:ureq", "dep:image"]

@@ -97,3 +97,32 @@ Qua rà soát mã nguồn `vrtfido/android` và tầng Rust database backend:
    - Chọn **Cho phép sử dụng pin ngầm** (*Allow background battery usage*).
 3. **Tắt tự động tạm dừng:**
    - Trong màn hình **Thông tin ứng dụng (App info)** của `vrtfido`, tắt: **Tạm dừng hoạt động của ứng dụng nếu không dùng** (*Pause app activity if unused*).
+
+---
+
+## 5. Sửa bổ sung cho hành vi đa nhiệm (Android 0.4.2)
+
+- `MainActivity` không còn dùng lỗi HTTP health check thoáng qua để tắt UI và
+  xóa `daemon_running`: biến này thể hiện **ý định bật dịch vụ của người dùng**,
+  chỉ bị xóa khi người dùng nhấn OFF/Stop từ thông báo.
+- Việc hồi phục Activity đặt `startRequested=true` trước khi Android tạo Service,
+  tránh race khiến lần polling đầu tiên ghi tắt dịch vụ trong lúc khởi động.
+- `VrtfidoService` kiểm tra flag đã lưu khi nhận intent null của `START_STICKY`;
+  không hồi sinh nếu người dùng chủ động tắt. `ACTION_STOP` từ notification
+  lưu OFF ngay lập tức.
+- JNI báo `startVrtfidoDaemon()` thành công sau khi Rust listener bind port:
+  không cần thử HTTP loopback làm tiêu chí sống/chết cho daemon. Watchdog kiểm
+  tra luồng native bằng JNI, tự khởi động lại tối đa 2 lần khi luồng thực sự thoát.
+- `MainActivity` hủy riêng các coroutine giao diện tại `onDestroy`; tiến trình
+  kết nối được sở hữu bởi Foreground Service.
+- Thêm chỉ báo trạng thái miễn tối ưu pin để dễ cấu hình và xác minh trên máy thật.
+- `android/app/build.gradle.kts` giữ định danh phát hành Android ở 0.4.2 (`versionCode = 26`), đồng nhất với Rust và các bản build desktop, dù mã đã chứa các bản vá đa nhiệm và tự khởi động sau reboot.
+- Hướng dẫn kiểm thử với điện thoại thật tại `ANDROID_BACKGROUND_TESTING.md`.
+
+## 6. Bảo toàn tần suất DB remote khi đa nhiệm
+
+- Không tăng heartbeat, không thêm remote health polling hoặc periodic WorkManager sync.
+- JNI watchdog 3 giây và UI polling 2 giây chỉ kiểm tra **trạng thái tiến trình cục bộ**, không gọi tới DB remote.
+- Giữ nguyên `src/db/resilient.rs`: shadow/queue SQLite và retry backoff; idle snapshot mỗi 300 giây.
+- Tự động mirror daemon settings chỉ khi các tham số cấu hình thực sự thay đổi; lưu revision để việc dựng lại Activity không ghi lặp vào SQLite queue, tránh kích hoạt remote sync vô ích.
+- Doze, kill process hoặc thay đổi mạng có thể yêu cầu reconnect thực, không đồng nghĩa với việc tăng tần suất kiểm tra theo thời gian.

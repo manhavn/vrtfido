@@ -29,6 +29,7 @@ class VrtfidoService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile private var stopping = false
 
     companion object {
         const val CHANNEL_ID = "vrtfido_daemon_channel"
@@ -37,6 +38,7 @@ class VrtfidoService : Service() {
         const val ACTION_STOP = "com.vrtfido.action.STOP"
         const val BROADCAST_STATUS = "com.vrtfido.broadcast.STATUS"
         const val EXTRA_IS_RUNNING = "is_running"
+        private const val MAX_NATIVE_RESTARTS = 2
 
         @Volatile var isRunning: Boolean = false
             private set
@@ -88,10 +90,22 @@ class VrtfidoService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            // The notification's Stop action must also clear the remembered ON choice.
+            // Otherwise opening the Activity would silently bring the server back.
+            ServerSettings.saveDaemonRunning(this, false)
             stopSelf()
             return START_NOT_STICKY
         }
+        // START_STICKY may recreate us with a null Intent after process death. Respect the
+        // user's last explicit ON/OFF choice; never resurrect a server that was switched off.
         val binding = ServerSettings.load(this)
+        if (!binding.daemonRunning) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        stopping = false
+        // Called promptly, before any native/database I/O: Android requires a newly started
+        // foreground service to post its notification within a few seconds.
         startForeground(NOTIFICATION_ID, buildNotification(binding, starting = !isRunning))
         startDaemon(binding)
         return START_STICKY
@@ -101,52 +115,69 @@ class VrtfidoService : Service() {
         if (isRunning || isStarting) return
         isStarting = true
         lastError = null
+        // Keep CPU work running while the screen is off. This is deliberately held only
+        // while the user has the daemon enabled; stopDaemon releases it unconditionally.
+        acquireWakeLock()
         broadcastStatus(false)
 
         serviceScope.launch {
             try {
                 check(loadError == null) { "Native library: $loadError" }
-                val error = startVrtfidoDaemon(daemonOptionsJson(binding))
-                check(error == null) { error ?: "Unknown native startup error" }
-                var reachable = false
-                for (attempt in 0 until 20) {
-                    if (!isActive) return@launch
-                    if (VrtfidoClient.isRunning(this@VrtfidoService)) {
-                        reachable = true
-                        break
+                val options = daemonOptionsJson(binding)
+                for (attempt in 0..MAX_NATIVE_RESTARTS) {
+                    if (!isActive || stopping) return@launch
+                    if (attempt > 0) delay(1500L * attempt)
+
+                    val error = startVrtfidoDaemon(options)
+                    // JNI startup can block while the Service is being stopped. If that
+                    // happened, close the newly created native daemon instead of leaking it.
+                    if (!isActive || stopping) {
+                        if (error == null) stopVrtfidoDaemon()
+                        return@launch
                     }
-                    delay(250)
+                    check(error == null) { error ?: "Unknown native startup error" }
+                    // JNI returns only once the Rust HTTP listener is bound. A transient
+                    // localhost HTTP probe is NOT proof that the daemon has stopped, especially
+                    // with OEM background-network throttling / a sleeping display.
+                    check(isDaemonRunning()) { getString(R.string.server_stopped_unexpectedly) }
+
+                    isRunning = true
+                    isStarting = false
+                    lastError = null
+                    (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+                        .notify(NOTIFICATION_ID, buildNotification(binding, starting = false))
+                    broadcastStatus(true)
+
+                    while (isActive && !stopping) {
+                        delay(3000)
+                        if (!isDaemonRunning()) break
+                    }
+                    if (!isActive || stopping) return@launch
+
+                    // An actual native-thread exit (not an HTTP timeout) is the only reason
+                    // to restart. Retry a bounded number of times to avoid a crash loop.
+                    isRunning = false
+                    isStarting = true
+                    lastError = getString(R.string.server_stopped_unexpectedly)
+                    broadcastStatus(false)
+                    (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+                        .notify(NOTIFICATION_ID, buildNotification(binding, starting = true))
                 }
-                check(reachable) { "Server started but ${binding.localUrl}/api/health is unreachable" }
-                if (!isActive) return@launch
-                acquireWakeLock()
-                isRunning = true
-                (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
-                    .notify(NOTIFICATION_ID, buildNotification(binding, starting = false))
+                error(getString(R.string.server_stopped_unexpectedly))
             } catch (_: CancellationException) {
                 return@launch
             } catch (e: Exception) {
                 lastError = e.message ?: e.javaClass.simpleName
                 Log.e("VrtfidoService", "Failed to start dashboard", e)
-                stopSelf()
             } catch (e: LinkageError) {
                 lastError = e.message ?: "Native library error"
                 Log.e("VrtfidoService", "Failed to load dashboard", e)
-                stopSelf()
             } finally {
-                isStarting = false
-                broadcastStatus(isRunning)
-            }
-            if (isRunning) {
-                while (isActive) {
-                    delay(3000)
-                    if (loadError == null && !isDaemonRunning()) {
-                        lastError = getString(R.string.server_stopped_unexpectedly)
-                        isRunning = false
-                        broadcastStatus(false)
-                        stopSelf()
-                        break
-                    }
+                if (!isRunning) {
+                    isStarting = false
+                    releaseWakeLock()
+                    broadcastStatus(false)
+                    if (!stopping) stopSelf()
                 }
             }
         }
@@ -221,6 +252,7 @@ class VrtfidoService : Service() {
     }
 
     private fun stopDaemon() {
+        stopping = true
         releaseWakeLock()
         isRunning = false
         isStarting = false
@@ -279,7 +311,11 @@ class VrtfidoService : Service() {
             address
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle(getString(R.string.notification_title))
+            // The service is not ready just because Android has created a notification.
+            // Only the JNI listener-ready signal promotes this text to "running".
+            .setContentTitle(getString(
+                if (starting) R.string.notification_title_starting else R.string.notification_title
+            ))
             .setContentText(message)
             .setStyle(NotificationCompat.BigTextStyle().bigText("$message • ${binding.localUrl}"))
             // The key from the app logo: the status bar tints whatever alpha it
@@ -297,6 +333,12 @@ class VrtfidoService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Removing the Activity from Recents is NOT an explicit Stop action. The foreground
+        // Service (stopWithTask=false) keeps listening and syncing independently of the UI.
+        super.onTaskRemoved(rootIntent)
+    }
 
     override fun onDestroy() {
         stopDaemon()

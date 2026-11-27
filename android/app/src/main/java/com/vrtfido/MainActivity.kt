@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import android.text.InputType
@@ -30,6 +31,8 @@ import com.google.android.material.materialswitch.MaterialSwitch
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -67,6 +70,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnExport: MaterialButton
     private lateinit var btnImport: MaterialButton
     private lateinit var btnBatterySettings: MaterialButton
+    private lateinit var tvBatteryStatus: TextView
 
     private val exportLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/json")
@@ -76,7 +80,7 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.OpenDocument()
     ) { uri -> uri?.let { importDatabase(it) } }
 
-    private val activityScope = CoroutineScope(Dispatchers.Main)
+    private val activityScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var pollJob: Job? = null
     private var startRequested = false
     private val requestNotificationPermission =
@@ -118,6 +122,7 @@ class MainActivity : AppCompatActivity() {
         btnLangEn = findViewById(R.id.btn_lang_en)
         btnLangVi = findViewById(R.id.btn_lang_vi)
         btnBatterySettings = findViewById(R.id.btn_battery_settings)
+        tvBatteryStatus = findViewById(R.id.tv_battery_status)
         btnBatterySettings.setOnClickListener {
             showBatterySettingsDialog()
         }
@@ -172,6 +177,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        updateBatteryStatus()
         restoreDaemonState()
         val filter = IntentFilter(VrtfidoService.BROADCAST_STATUS)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -189,6 +195,13 @@ class MainActivity : AppCompatActivity() {
             unregisterReceiver(statusReceiver)
         } catch (_: Exception) {}
         pollJob?.cancel()
+    }
+
+    override fun onDestroy() {
+        // Cancel UI requests only. The daemon belongs to VrtfidoService, not this Activity,
+        // so opening another app / rotating the device never cancels the actual connection.
+        activityScope.cancel()
+        super.onDestroy()
     }
 
     /**
@@ -305,10 +318,18 @@ class MainActivity : AppCompatActivity() {
 
     private fun startServiceInForeground() {
         val intent = Intent(this, VrtfidoService::class.java).apply { action = VrtfidoService.ACTION_START }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(intent)
-        } else {
-            startService(intent)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(intent)
+            } else {
+                startService(intent)
+            }
+        } catch (e: RuntimeException) {
+            // Android 12+ can reject a new FGS start while the app is not visible (e.g. a
+            // permission dialog was dismissed after switching apps). Retry on next onResume.
+            startRequested = false
+            autoStartAttempted = false
+            toast(getString(R.string.service_failed, e.message ?: e.javaClass.simpleName))
         }
     }
 
@@ -316,10 +337,10 @@ class MainActivity : AppCompatActivity() {
         pollJob?.cancel()
         pollJob = activityScope.launch {
             while (isActive) {
-                val running = withContext(Dispatchers.IO) {
-                    VrtfidoService.isRunning && VrtfidoClient.isRunning(this@MainActivity)
-                }
-                updateUI(running, VrtfidoService.isStarting, VrtfidoService.lastError)
+                // Report the SERVICE's native state. A single failed HTTP health request
+                // (Doze, OEM throttling, slow DB, network handoff) must not flip the ON switch
+                // or erase the user's persisted request to keep the server running.
+                updateUI(VrtfidoService.isRunning, VrtfidoService.isStarting, VrtfidoService.lastError)
                 delay(2000)
             }
         }
@@ -331,10 +352,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateUI(running: Boolean, starting: Boolean, error: String?) {
         if (running || error != null) startRequested = false
-        if (!running && !starting && !startRequested) {
-            // The daemon is down (stopped or failed): a later app launch must not auto-start it.
-            ServerSettings.saveDaemonRunning(this, false)
-        }
+        // Do NOT write daemon_running=false from observation alone. In particular an Activity
+        // recreated just before Service.onStartCommand runs would otherwise erase the desired
+        // ON state and prevent START_STICKY recovery. Only explicit Stop writes false.
         val pending = starting || startRequested
         val checked = running || pending
         if (switchService.isChecked != checked) {
@@ -455,6 +475,7 @@ class MainActivity : AppCompatActivity() {
         currentLanguage = binding.language
         if (binding.daemonRunning && !VrtfidoService.isRunning && !VrtfidoService.isStarting && !autoStartAttempted) {
             autoStartAttempted = true
+            startRequested = true
             startServiceInForeground()
             activityScope.launch {
                 delay(4000)
@@ -497,6 +518,10 @@ class MainActivity : AppCompatActivity() {
                 )
                 if (!ServerSettings.validate(adopted.host, adopted.port, adopted.database)) return@launch
                 ServerSettings.save(this@MainActivity, adopted)
+                // This configuration was read from the same database; it is already mirrored.
+                ServerSettings.markSettingsMirrored(
+                    this@MainActivity, ServerSettings.currentSettingsRevision(this@MainActivity)
+                )
                 editHost.setText(adopted.host)
                 editPort.setText(adopted.port.toString())
                 editDatabase.setText(adopted.database)
@@ -511,7 +536,8 @@ class MainActivity : AppCompatActivity() {
     /** Mirrors the confirmed parameters into the database so a reinstall can restore them. */
     private fun pushSettingsToServer() {
         val binding = ServerSettings.load(this)
-        if (!binding.configured) return
+        if (!binding.configured || !ServerSettings.needsSettingsMirror(this)) return
+        val revision = ServerSettings.currentSettingsRevision(this)
         activityScope.launch {
             withContext(Dispatchers.IO) {
                 val daemon = JSONObject()
@@ -522,10 +548,13 @@ class MainActivity : AppCompatActivity() {
                     .put("auth_token", binding.authToken)
                     .put("debug", binding.debugMode)
                     .put("running", true)
-                VrtfidoClient.updateSettings(
+                val accepted = VrtfidoClient.updateSettings(
                     this@MainActivity,
                     JSONObject().put("language", binding.language).put("daemon", daemon)
                 )
+                if (accepted) {
+                    ServerSettings.markSettingsMirrored(this@MainActivity, revision)
+                }
             }
         }
     }
@@ -567,7 +596,24 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun updateBatteryStatus() {
+        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val exempt = powerManager.isIgnoringBatteryOptimizations(packageName)
+        tvBatteryStatus.setText(
+            if (exempt) R.string.battery_status_unrestricted
+            else R.string.battery_status_restricted
+        )
+        tvBatteryStatus.setTextColor(ContextCompat.getColor(
+            this, if (exempt) R.color.status_green else R.color.text_secondary
+        ))
+    }
+
     private fun requestIgnoreBatteryOptimizations() {
+        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+        if (powerManager.isIgnoringBatteryOptimizations(packageName)) {
+            toast(getString(R.string.battery_status_unrestricted))
+            return
+        }
         try {
             val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
                 data = Uri.parse("package:$packageName")

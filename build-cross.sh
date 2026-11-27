@@ -327,6 +327,15 @@ for target in "${BUILD_TARGETS[@]}"; do
       export RUSTFLAGS="$CROSS_RUSTFLAGS -C target-feature=+crt-static -C link-arg=/ignore:4099"
       cargo xwin build --release --features gui --target "$target"
       ;;
+    *windows*gnullvm*)
+      # Rust passes `-nolibc --unwindlib=libunwind -static-libgcc` for windows-gnullvm, which
+      # zig cc 0.13 ignores without an explicit `-lunwind`, leaving `_Unwind_*` and
+      # `_GCC_specific_handler` unresolved. Passing `-lunwind` makes zig statically link its
+      # bundled libunwind (importing only built-in Windows DLLs), and `-A linker_messages`
+      # suppresses zig's toolchain-only `-O1` and libunwind redeclaration notices.
+      export RUSTFLAGS="$CROSS_RUSTFLAGS -A linker_messages -C link-arg=-lunwind"
+      cargo zigbuild --release --features gui --target "$target"
+      ;;
     *windows*)
       # gnu / gnullvm: zig carries compiler, assembler and linker, so this flavour needs no
       # system package at all, and its binaries import only DLLs that ship with Windows.
@@ -341,13 +350,14 @@ for target in "${BUILD_TARGETS[@]}"; do
     *musl*)
       # A musl build additionally drops `cdylib` (only the Android JNI library needs that crate type
       # and Cargo cannot scope [lib] crate-type per target), and that notice carries no lint name of
-      # its own. Nothing in this crate is gated on target_env, and the GNU targets lint every line,
-      # so the warnings group is allowed for the musl packaging builds alone.
+      # its own. The native credential-store backend is intentionally omitted from musl builds;
+      # GNU desktop packages carry it. The warnings group is allowed for these static builds alone.
       #
       # The static musl archives stay CLI-only: they exist for servers and containers that need one
       # self-contained file, where the prompt window has no display to draw on anyway.
       export RUSTFLAGS="$CROSS_RUSTFLAGS -A warnings"
-      cargo zigbuild --release --target "$target"
+      # The static musl package is CLI-only and does not link a desktop credential-store backend.
+      cargo zigbuild --release --no-default-features --target "$target"
       ;;
     *)
       # Linux `gnu`: the daemon together with the prompt window, for a desktop host. Same

@@ -17,10 +17,6 @@ pub(crate) fn is_enabled() -> bool {
         .is_ok()
 }
 
-pub(crate) fn set_enabled(enabled: bool) -> io::Result<()> {
-    set_enabled_with_args(enabled, None)
-}
-
 pub(crate) fn set_enabled_with_args(enabled: bool, custom_args: Option<&[String]>) -> io::Result<()> {
     let key = run_key(KEY_READ | KEY_WRITE)?;
 
@@ -33,6 +29,7 @@ pub(crate) fn set_enabled_with_args(enabled: bool, custom_args: Option<&[String]
             Some(args) => args.to_vec(),
             None => super::get_retained_startup_args(),
         };
+        super::reject_insecure_startup_args(&retained)?;
         command.extend(
             retained
                 .iter()
@@ -51,7 +48,7 @@ pub(crate) fn set_enabled_with_args(enabled: bool, custom_args: Option<&[String]
     }
 }
 
-/// Rewrite the value when its command names a different executable than the one running now.
+/// Rewrite the value when its executable has changed or it still carries a legacy database credentials.
 /// Nothing to do - and nothing created - when autostart is off.
 pub(crate) fn refresh() -> io::Result<()> {
     let key = match run_key(KEY_READ | KEY_WRITE) {
@@ -63,21 +60,31 @@ pub(crate) fn refresh() -> io::Result<()> {
         Err(_) => return Ok(()),
     };
 
-    let retained = super::get_retained_startup_args();
-    if !retained.is_empty() {
-        return set_enabled(true);
-    }
-
+    let mut retained = super::get_retained_startup_args();
     let exe = super::startup_exe()?;
     let (recorded, args) = super::split_exec(&command);
-    if recorded == exe.display().to_string() {
+    let parsed_args = super::split_command_args(&args);
+    if !retained.is_empty() {
+        super::preserve_legacy_database_selection(&mut retained, &parsed_args)?;
+        return set_enabled_with_args(true, Some(&retained));
+    }
+
+    let migrated_args = super::migrate_stored_database_args(&parsed_args)?;
+    if recorded == exe.display().to_string() && migrated_args.is_none() {
         return Ok(());
     }
 
-    // Same shape as `set_enabled`: one quoted word per argument, the stored arguments kept as
-    // they are.
+    // Same shape as `set_enabled_with_args`: one quoted word per argument. If an older entry still contains
+    // a database credentials, move it to the credential store before writing the sanitized command.
+    let suffix = match migrated_args {
+        Some(safe_args) => {
+            let rendered = super::render_command_args(&safe_args);
+            if rendered.is_empty() { String::new() } else { format!(" {rendered}") }
+        }
+        None => args,
+    };
     key.set_value(
         VALUE_NAME,
-        &format!("{}{}", super::quote_arg(&exe.display().to_string()), args),
+        &format!("{}{}", super::quote_arg(&exe.display().to_string()), suffix),
     )
 }

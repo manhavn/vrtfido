@@ -218,6 +218,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let no_tray = args.iter().any(|a| a == "--no-tray");
     let enable_autostart = args.iter().any(|a| a == "--autostart" || a == "--enable-autostart");
     let disable_autostart = args.iter().any(|a| a == "--no-autostart" || a == "--disable-autostart");
+    // Internal autostart marker: all database connection settings live in the OS credential store.
+    let secure_database = args.iter().any(|a| a == "--secure-database");
     // The identity is process-wide and a credential records it at creation time, so fix it before
     // anything can serve a WebAuthn request - including the daemon child, which inherits the flags.
     passkey::set_google_aaguid(google_aaguid);
@@ -313,12 +315,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        let child_args: Vec<String> = args
+        let mut child_args: Vec<String> = args
             .iter()
             .skip(1)
             .filter(|a| *a != "--daemon" && *a != "-b")
             .cloned()
             .collect();
+        let mut remove_database_environment = child_args.iter().any(|arg| arg == "--secure-database");
+        if remove_database_environment {
+            // Even if a legacy entry has both marker and a raw token, never pass the raw
+            // credential to the long-lived process. The secure marker wins on startup.
+            child_args = autostart::replace_database_args_with_secure_marker(&child_args);
+        }
+        if !remove_database_environment {
+            if let Some(config) = autostart::database_config_from_process_args(&child_args) {
+                // The foreground first-run command is unchanged. Save the database URL and any
+                // separate authentication token before spawning the long-lived daemon child.
+                autostart::store_database_config(&config).map_err(|error| {
+                    format!("[SECURITY] Cannot securely start daemon with database credentials: {error}")
+                })?;
+                child_args = autostart::replace_database_args_with_secure_marker(&child_args);
+                remove_database_environment = true;
+            }
+        }
         if uhid_enabled {
             println!("[UHID] Checking /dev/uhid access permission...");
             #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -342,6 +361,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::from(log_file))
             .stderr(std::process::Stdio::from(err_file));
+        if remove_database_environment {
+            command.env_remove("DATABASE_URL").env_remove("DB_URL")
+                .env_remove("LIBSQL_AUTH_TOKEN").env_remove("DATABASE_AUTH_TOKEN");
+        }
         // Windows: a child that keeps the parent's console is torn down with it, so closing the
         // terminal would stop the daemon. `DETACHED_PROCESS` gives it no console at all (the
         // output already goes to the log file) and `CREATE_NEW_PROCESS_GROUP` keeps Ctrl+C in the
@@ -438,25 +461,58 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             } else if a.starts_with(&prefix) {
                 return Some(a[prefix.len()..].to_string());
+            } else if let Some(short) = short {
+                if let Some(value) = a.strip_prefix(&format!("{short}=")) {
+                    return Some(value.to_string());
+                }
             }
         }
         None
     };
 
-    let db_spec = get_opt("--database", Some("-D"))
+    // A previous autostart (or a daemon fork) uses the secure marker and never needs the
+    // original URL/token on the process command line. The first manual invocation still
+    // accepts every database scheme, a local SQLite path and LibSQL authentication tokens.
+    let saved_database = if secure_database {
+        Some(autostart::load_database_config()?.ok_or(
+            "Autostart requested database credentials but none were found in the OS credential store. Run VrtFido with --database <SPEC> first.",
+        )?)
+    } else {
+        None
+    };
+    let explicit_db_spec = get_opt("--database", Some("-D"))
         .or_else(|| get_opt("--db", None))
         .or_else(|| std::env::var("DATABASE_URL").ok())
-        .or_else(|| std::env::var("DB_URL").ok())
+        .or_else(|| std::env::var("DB_URL").ok());
+    let db_spec = saved_database.as_ref()
+        .map(|config| config.spec.clone())
+        .or(explicit_db_spec)
         .unwrap_or_else(|| "authenticator.db".to_string());
-
-    let db_type = get_opt("--db-type", None)
+    let db_type = saved_database.as_ref()
+        .and_then(|config| config.db_type.clone())
+        .or_else(|| get_opt("--db-type", None))
         .or_else(|| std::env::var("DB_TYPE").ok())
         .or_else(|| std::env::var("DATABASE_TYPE").ok());
-
-    let auth_token = get_opt("--auth-token", None)
+    let auth_token = saved_database.as_ref()
+        .and_then(|config| config.auth_token.clone())
+        .or_else(|| get_opt("--auth-token", None))
         .or_else(|| get_opt("--db-token", None))
         .or_else(|| std::env::var("LIBSQL_AUTH_TOKEN").ok())
         .or_else(|| std::env::var("DATABASE_AUTH_TOKEN").ok());
+
+    // Save an explicitly supplied connection at first use, even in foreground mode: a later
+    // tray/Web CMS toggle may enable autostart from a GUI process without the original CLI.
+    // A foreground run may continue if the keyring is unavailable; a service rewrite may not.
+    let mut database_credential_ready = true;
+    if !secure_database {
+        if let Some(config) = autostart::database_config_from_process_args(&args[1..]) {
+            if let Err(error) = autostart::store_database_config(&config) {
+                database_credential_ready = false;
+                eprintln!("[SECURITY] Unable to save database connection in the OS credential store: {}", error);
+                eprintln!("[SECURITY] Autostart cannot use these credentials until secure storage is available.");
+            }
+        }
+    }
 
     let (default_shadow, default_queue) = default_resilient_paths(&db_spec, db_type.as_deref());
     let shadow_override = get_opt("--shadow-db", None).or_else(|| std::env::var("SHADOW_DB").ok());
@@ -468,15 +524,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let export_file = get_opt("--export", None);
     let import_file = get_opt("--import", None);
 
-    let mask_db_url = |url: &str| -> String {
-        if let Ok(mut parsed) = url::Url::parse(url) {
-            if parsed.password().is_some() {
-                let _ = parsed.set_password(Some("***"));
+    // Do not print URL query strings or URI paths: some providers embed connection tokens in
+    // either location, not only in the username/password pair of the authority component.
+    let mask_db_url = |spec: &str| -> String {
+        if let Ok(parsed) = url::Url::parse(spec) {
+            if spec.contains("://") {
+                return format!("{}://[redacted]", parsed.scheme());
             }
-            parsed.to_string()
-        } else {
-            url.to_string()
         }
+        if db_type.as_deref().is_some_and(|kind| matches!(kind.to_ascii_lowercase().as_str(),
+            "postgres" | "postgresql" | "mysql" | "mariadb" | "mongodb" | "mongo")) {
+            return "[database connection redacted]".to_string();
+        }
+        spec.to_string()
     };
 
     println!("============================================================");
@@ -642,8 +702,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(()) => println!("[AUTOSTART] Autostart with system disabled."),
             Err(e) => eprintln!("[AUTOSTART] Failed to disable autostart: {}", e),
         }
-    } else {
+    } else if database_credential_ready {
         refresh_autostart_entry();
+    } else {
+        // Never update a legacy entry until its credentials have been saved successfully.
+        eprintln!("[AUTOSTART] Skipping startup-entry rewrite because database credentials were not saved securely.");
     }
 
     // 3. Check and grant /dev/uhid access via sudo if needed - only when the virtual device is

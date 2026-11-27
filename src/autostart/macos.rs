@@ -23,11 +23,6 @@ pub(crate) fn is_enabled() -> bool {
     matches!(plist_path(), Ok(path) if path.exists())
 }
 
-#[allow(dead_code)]
-pub(crate) fn set_enabled(enabled: bool) -> io::Result<()> {
-    set_enabled_with_args(enabled, None)
-}
-
 pub(crate) fn set_enabled_with_args(enabled: bool, custom_args: Option<&[String]>) -> io::Result<()> {
     let path = plist_path()?;
 
@@ -38,6 +33,7 @@ pub(crate) fn set_enabled_with_args(enabled: bool, custom_args: Option<&[String]
             Some(args) => args.to_vec(),
             None => super::get_retained_startup_args(),
         };
+        super::reject_insecure_startup_args(&retained)?;
         program.extend(retained);
         if !program.iter().any(|a| a == "--daemon") {
             program.push("--daemon".to_string());
@@ -83,8 +79,22 @@ pub(crate) fn refresh() -> io::Result<()> {
     };
 
     let exe = super::startup_exe()?;
-    let retained = super::get_retained_startup_args();
-    match rewrite_plist(&content, &exe, Some(&retained)) {
+    let mut retained = super::get_retained_startup_args();
+    let existing_args = program_arguments(&content)
+        .map(|arguments| arguments.into_iter().skip(1).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let migrated_args = if retained.is_empty() {
+        super::migrate_stored_database_args(&existing_args)?
+    } else {
+        super::preserve_legacy_database_selection(&mut retained, &existing_args)?;
+        None
+    };
+    let new_args = if retained.is_empty() {
+        migrated_args.as_deref()
+    } else {
+        Some(retained.as_slice())
+    };
+    match rewrite_plist(&content, &exe, new_args) {
         Some(updated) => {
             std::fs::write(&path, &updated)?;
             let _ = std::process::Command::new("launchctl")
@@ -281,8 +291,7 @@ mod tests {
         let new_args = vec![
             "--db-type".to_string(),
             "mongodb".to_string(),
-            "--database".to_string(),
-            "mongodb://localhost:27017/db".to_string(),
+            "--secure-database".to_string(),
             "--unlimited-fps".to_string(),
             "--google-aaguid".to_string(),
         ];
@@ -294,8 +303,7 @@ mod tests {
                 daemon.display().to_string(),
                 "--db-type".to_string(),
                 "mongodb".to_string(),
-                "--database".to_string(),
-                "mongodb://localhost:27017/db".to_string(),
+                "--secure-database".to_string(),
                 "--unlimited-fps".to_string(),
                 "--google-aaguid".to_string(),
                 "--daemon".to_string(),

@@ -160,11 +160,6 @@ pub fn generate_desktop_entry(exe_path: &Path, extra_args: &[String]) -> String 
     )
 }
 
-/// Enable or disable autostart by writing or removing the desktop file.
-pub(crate) fn set_enabled(enabled: bool) -> std::io::Result<()> {
-    set_enabled_with_args(enabled, None)
-}
-
 pub(crate) fn set_enabled_with_args(enabled: bool, custom_args: Option<&[String]>) -> std::io::Result<()> {
     let desktop_path = get_autostart_desktop_path().ok_or_else(|| {
         std::io::Error::new(
@@ -195,6 +190,7 @@ pub fn set_autostart_at_path(
     extra_args: &[String],
 ) -> std::io::Result<()> {
     if enabled {
+        super::reject_insecure_startup_args(extra_args)?;
         if let Some(parent) = desktop_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -224,14 +220,21 @@ pub(crate) fn refresh() -> std::io::Result<()> {
     if !path.exists() {
         return Ok(());
     }
-    let retained = super::get_retained_startup_args();
-    if !retained.is_empty() {
-        return set_enabled(true);
-    }
+    let mut retained = super::get_retained_startup_args();
     let content = match std::fs::read_to_string(&path) {
         Ok(content) => content,
         Err(_) => return Ok(()),
     };
+    let existing_args = content
+        .lines()
+        .find_map(|line| line.strip_prefix("Exec="))
+        .map(super::split_exec)
+        .map(|(_, args)| super::split_command_args(&args))
+        .unwrap_or_default();
+    if !retained.is_empty() {
+        super::preserve_legacy_database_selection(&mut retained, &existing_args)?;
+        return set_enabled_with_args(true, Some(&retained));
+    }
 
     // The entry names our icon, so the file has to be there. This is also the
     // repair path for an entry that is already up to date but whose icon went
@@ -242,16 +245,16 @@ pub(crate) fn refresh() -> std::io::Result<()> {
         eprintln!("[AUTOSTART] Could not install the menu icon: {e}");
     }
 
-    match refresh_entry(&content, &startup_exe()?) {
+    match refresh_entry(&content, &startup_exe()?)? {
         Some(updated) => std::fs::write(&path, updated),
         None => Ok(()),
     }
 }
 
 /// Put the current executable at the front of the `Exec=` line and the current icon on the
-/// `Icon=` line, keeping every other line byte for byte. `None` when both are already what
-/// this build writes, which is the normal case at every start between upgrades.
-fn refresh_entry(content: &str, exe: &Path) -> Option<String> {
+/// `Icon=` line, keeping every other line byte for byte. Legacy database credentialss are migrated to the
+/// native credential store before the `Exec=` line is rewritten. `None` when no change is needed.
+fn refresh_entry(content: &str, exe: &Path) -> std::io::Result<Option<String>> {
     let current = exe.display().to_string();
     let mut lines: Vec<String> = Vec::new();
     let mut seen_exec = false;
@@ -263,6 +266,18 @@ fn refresh_entry(content: &str, exe: &Path) -> Option<String> {
             if !seen_exec {
                 seen_exec = true;
                 let (recorded, args) = super::split_exec(value);
+                let parsed_args = super::split_command_args(&args);
+                if let Some(safe_args) = super::migrate_stored_database_args(&parsed_args)? {
+                    let rendered_args = super::render_command_args(&safe_args);
+                    let suffix = if rendered_args.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {rendered_args}")
+                    };
+                    lines.push(format!("Exec={}{}", quote_arg(&current), suffix));
+                    changed = true;
+                    continue;
+                }
                 if recorded != current {
                     lines.push(format!("Exec={}{}", quote_arg(&current), args));
                     changed = true;
@@ -283,7 +298,7 @@ fn refresh_entry(content: &str, exe: &Path) -> Option<String> {
     }
 
     if !changed {
-        return None;
+        return Ok(None);
     }
 
     let mut updated = lines.join("\n");
@@ -291,7 +306,7 @@ fn refresh_entry(content: &str, exe: &Path) -> Option<String> {
     if content.ends_with('\n') {
         updated.push('\n');
     }
-    Some(updated)
+    Ok(Some(updated))
 }
 
 #[cfg(test)]
@@ -361,7 +376,9 @@ mod tests {
         );
 
         let shim = Path::new("/home/dev/.local/share/mise/shims/vrtfido");
-        let updated = refresh_entry(&entry, shim).expect("the entry names the superseded install");
+        let updated = refresh_entry(&entry, shim)
+            .expect("refresh succeeds")
+            .expect("the entry names the superseded install");
 
         assert!(updated.contains("Exec=/home/dev/.local/share/mise/shims/vrtfido --db-type mongodb --daemon"));
         assert!(!updated.contains("0.3.7"));
@@ -378,21 +395,25 @@ mod tests {
         assert_eq!(unchanged(&updated), unchanged(&entry));
 
         // A path with spaces keeps the quoting the FreeDesktop spec (and `split_exec`) expects.
-        let spaced = refresh_entry(&entry, Path::new("/opt/my tools/vrtfido")).expect("rewrite");
+        let spaced = refresh_entry(&entry, Path::new("/opt/my tools/vrtfido"))
+            .expect("refresh succeeds")
+            .expect("rewrite");
         assert!(spaced.contains("Exec=\"/opt/my tools/vrtfido\" --db-type mongodb --daemon"));
 
         // A second pass changes nothing: the entry already names the running binary.
-        assert!(refresh_entry(&updated, shim).is_none());
+        assert!(refresh_entry(&updated, shim).expect("refresh succeeds").is_none());
 
         // An entry written by an older build still points at the theme's shield icon, which
         // would leave the menu entry looking like something else.
         let legacy = entry.replace("Icon=vrtfido", "Icon=security-high");
-        let migrated = refresh_entry(&legacy, old_exe).expect("the entry names the old icon");
+        let migrated = refresh_entry(&legacy, old_exe)
+            .expect("refresh succeeds")
+            .expect("the entry names the old icon");
         assert!(migrated.contains("Icon=vrtfido"));
         assert!(!migrated.contains("security-high"));
         assert_eq!(migrated.matches("Icon=").count(), 1);
         assert_eq!(migrated.matches("Exec=").count(), 1);
-        assert!(refresh_entry(&migrated, old_exe).is_none());
+        assert!(refresh_entry(&migrated, old_exe).expect("refresh succeeds").is_none());
     }
 
     #[test]

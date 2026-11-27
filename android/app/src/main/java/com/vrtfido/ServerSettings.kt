@@ -30,6 +30,11 @@ data class ServerBinding(
 
 object ServerSettings {
     private const val PREFS = "vrtfido_server"
+    // A revision changes only when the saved daemon configuration changes. Activity recreations,
+    // Home/Recents navigation and START_STICKY recovery must not write the same settings to the
+    // shadow SQLite queue again: such writes could wake the existing remote sync worker.
+    private const val SETTINGS_REVISION = "settings_revision"
+    private const val MIRRORED_SETTINGS_REVISION = "mirrored_settings_revision"
     // Loopback by default: the Web CMS has no authentication, so reaching it from the LAN is an
     // explicit choice (`0.0.0.0`) rather than something a fresh install is exposed to.
     const val DEFAULT_HOST = "127.0.0.1"
@@ -63,9 +68,17 @@ object ServerSettings {
             }
         } && port in 1..65535 && database.isNotBlank()
 
+    @Synchronized
     fun save(context: Context, binding: ServerBinding) {
         require(validate(binding.host, binding.port, binding.database))
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+        val previous = load(context)
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val parametersChanged = !previous.configured ||
+            previous.host != binding.host || previous.port != binding.port ||
+            previous.database != binding.database || previous.dbType != binding.dbType ||
+            previous.authToken != binding.authToken || previous.debugMode != binding.debugMode ||
+            previous.unlimitedFingerprints != binding.unlimitedFingerprints
+        val editor = prefs.edit()
             .putString("host", binding.host)
             .putInt("port", binding.port)
             .putString("database", binding.database)
@@ -76,7 +89,30 @@ object ServerSettings {
             .putString("language", binding.language)
             .putBoolean("daemon_running", binding.daemonRunning)
             .putBoolean("configured", binding.configured)
-            .apply()
+        if (parametersChanged) {
+            editor.putLong(SETTINGS_REVISION, prefs.getLong(SETTINGS_REVISION, 0L) + 1L)
+        }
+        // Persist the user's ON state before the Android service is started/recreated.
+        editor.commit()
+    }
+
+    fun currentSettingsRevision(context: Context): Long =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getLong(SETTINGS_REVISION, 0L)
+
+    fun needsSettingsMirror(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        return prefs.getLong(MIRRORED_SETTINGS_REVISION, -1L) !=
+            prefs.getLong(SETTINGS_REVISION, 0L)
+    }
+
+    @Synchronized
+    fun markSettingsMirrored(context: Context, revision: Long) {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        // An older in-flight request must not mark a newer configuration as mirrored.
+        if (prefs.getLong(SETTINGS_REVISION, 0L) == revision) {
+            prefs.edit().putLong(MIRRORED_SETTINGS_REVISION, revision).commit()
+        }
     }
 
     /** Stores only the language, leaving the daemon parameters untouched. */
@@ -90,6 +126,6 @@ object ServerSettings {
     fun saveDaemonRunning(context: Context, running: Boolean) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putBoolean("daemon_running", running)
-            .apply()
+            .commit()
     }
 }

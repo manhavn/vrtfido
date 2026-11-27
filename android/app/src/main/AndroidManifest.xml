@@ -4,6 +4,8 @@
     <!-- Network permissions for local Axum server -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Restore a user-enabled service after the first unlock following device reboot. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <!-- Foreground Service permissions -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -56,7 +58,21 @@
                 android:value="true" />
         </service>
 
-        <!-- vrtfido Daemon Background Service -->
+        <!-- Only post-unlock boot is handled: ServerSettings, SQLite shadow/queue and tokens live
+             in credential-encrypted app storage. Never start the daemon before first unlock. -->
+        <receiver
+            android:name=".BootReceiver"
+            android:enabled="true"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Always-on FIDO2 authenticator daemon. This is a user-enabled, indefinite listener,
+             NOT a bounded file transfer; dataSync FGS would hit Android 15's 6-hour quota.
+             Keep the specialUse reason accurate for app-store review. -->
         <service
             android:name=".VrtfidoService"
             android:enabled="true"

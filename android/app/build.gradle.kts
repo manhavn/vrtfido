@@ -11,8 +11,7 @@ android {
         applicationId = "com.vrtfido"
         minSdk = 28
         targetSdk = 35
-        // Android rejects an APK that keeps the versionCode of an installed one, so the integer
-        // follows the name: 26 pairs with 0.4.2.
+        // All VrtFido platform releases use 0.4.2. Keep the existing reboot recovery fix.
         versionCode = 26
         versionName = "0.4.2"
 

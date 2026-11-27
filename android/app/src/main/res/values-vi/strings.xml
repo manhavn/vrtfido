@@ -20,6 +20,7 @@
     <string name="status_label">Trạng thái dịch vụ</string>
     <string name="power_switch">Bật / Tắt dịch vụ</string>
     <string name="notification_channel_name">VrtFido Background Service</string>
+    <string name="notification_title_starting">VrtFido Authenticator đang khởi động</string>
     <string name="notification_title">VrtFido Authenticator đang hoạt động</string>
     <string name="notification_text">Sẵn sàng nhận yêu cầu Passkey từ hệ thống và Web CMS</string>
     <string name="create_entry_description">Lưu Passkey vào VrtFido cho %1$s</string>
@@ -50,6 +51,9 @@
     <string name="auth_token_hint">bỏ trống nếu không dùng (MongoDB để thông tin đăng nhập trong URL)</string>
     <string name="flag_debug">--debug: ghi log gói tin chi tiết</string>
 
+    <!-- Cảnh báo bảo mật, có mặt trên mọi giao diện của dự án -->
+    <string name="security_warning">⚠️ CẢNH BÁO BẢO MẬT — ỨNG DỤNG NÀY CHỈ DÀNH RIÊNG CHO CHUYÊN GIA BẢO MẬT, KHÔNG DÀNH CHO NGƯỜI DÙNG PHỔ THÔNG. Cấp quyền hoặc sử dụng ứng dụng có thể khiến toàn bộ tài khoản bị đánh cắp vĩnh viễn, không thể phục hồi. Hãy xoá ứng dụng ngay và chuyển sang ứng dụng đáng tin cậy hơn như Google Password Manager. Chúng tôi không chịu trách nhiệm nếu tài khoản của bạn bị đánh cắp.</string>
+
     <!-- Language switch -->
     <string name="app_tagline">Trình xác thực Passkey ảo</string>
     <string name="language_en">EN</string>
@@ -74,4 +78,6 @@
     <string name="battery_dialog_message">Để duy trì kết nối database liên tục khi app ở dưới nền:\n\n1. Bỏ qua tối ưu pin (Doze Whitelist).\n2. Trên máy Vivo/Xiaomi/Samsung: vào Thông tin ứng dụng → Pin → chọn \"Cho phép sử dụng pin ngầm\" (hoặc \"Không hạn chế\").</string>
     <string name="battery_action_whitelist">Cấp quyền bỏ qua tối ưu</string>
     <string name="battery_action_app_settings">Mở Cài đặt ứng dụng</string>
+    <string name="battery_status_unrestricted">Đã được miễn tối ưu pin. Vẫn cần kiểm tra quyền chạy ngầm riêng của nhà sản xuất.</string>
+    <string name="battery_status_restricted">Đang bị tối ưu pin. Hãy cấu hình chạy ngầm để hạn chế mất kết nối.</string>
 </resources>
