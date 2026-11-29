@@ -28,7 +28,20 @@ assert 'ServerSettings.load(context).daemonRunning' in receiver
 assert 'ContextCompat.startForegroundService(' in receiver
 assert 'VrtfidoClient' not in receiver
 assert 'notification_title_starting' in service
-print('PASS: boot restore / background service / remote DB cadence invariants')
+# Notification permission (Android 13+) must never gate the foreground daemon.
+# A denied prompt must not trigger a second, late FGS start from the callback.
+assert 'val serviceStartRequested = startServiceInForeground()' in activity
+assert activity.index('val serviceStartRequested = startServiceInForeground()') < activity.index('requestNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)')
+permission_cb = activity.split('private val requestNotificationPermission =', 1)[1].split('private val statusReceiver', 1)[0]
+assert 'startServiceInForeground()' not in permission_cb
+assert 'notification_asked' in activity
+assert 'private fun refreshForegroundNotification(' in service
+assert 'startForeground(NOTIFICATION_ID, buildNotification(binding, starting))' in service
+assert '.notify(NOTIFICATION_ID, buildNotification(' not in service
+# The first promotion to FGS must remain mandatory, not swallowed as best-effort.
+assert service.index('startForeground(NOTIFICATION_ID, buildNotification(binding, starting = !isRunning))') < service.index('startDaemon(binding)')
+assert 'versionName = "0.4.2"' in Path('android/app/build.gradle.kts').read_text()
+print('PASS: boot restore / silent notification permission / background service / remote DB cadence invariants')
 PY
 
 if command -v kotlinc >/dev/null 2>&1 && command -v java >/dev/null 2>&1; then

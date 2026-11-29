@@ -13,6 +13,47 @@ khi người dùng bấm Home, chuyển app hoặc vuốt bỏ task từ màn h�
 hồi, nhưng Android có quyền trì hoãn/không khởi chạy lại. Đây **không** phải cam
 kết kết nối 24/7, đặc biệt với ROM có cơ chế dọn tiến trình riêng.
 
+## Chạy nền khi từ chối quyền thông báo (Android 13+)
+
+- `POST_NOTIFICATIONS` **không** phải quyền bắt buộc để mở Foreground Service.
+  `MainActivity` yêu cầu khởi động service **trước** khi hỏi quyền; người dùng có
+  thể chọn **Không cho phép**, bỏ qua hộp thoại, hoặc tắt notification trong
+  Settings mà daemon vẫn được phép chạy. Chỉ hỏi quyền một lần khi bật thủ công.
+- Dịch vụ **luôn** gọi `startForeground(...)` với Notification hợp lệ; Android
+  13+ có thể ẩn nó khỏi ngăn thông báo nếu bị từ chối quyền, nhưng vẫn hiển thị
+  trạng thái Foreground Service trong Task Manager. Không cố tạo "dịch vụ ẩn"
+  vi phạm mô hình hệ thống. Với Android 12 trở xuống, notification FGS vẫn có thể
+  hiển thị theo chính sách hệ thống.
+- Sau khi native listener sẵn sàng (hoặc cần restart), Service dùng API
+  `startForeground` để cập nhật thông báo mà không phụ thuộc quyền đăng thông
+  báo thường; cập nhật thất bại không được dừng vòng watchdog/native daemon.
+- Nếu người dùng từng từ chối và sau này muốn thấy notification, bật lại ở
+  **Cài đặt Android → Ứng dụng → VrtFido → Thông báo**. Không cần sửa DB/cấu hình.
+
+### Thử quyền bị từ chối (cần điện thoại thật để xác nhận)
+
+1. Android 13+: mở app, bật service và nhấn **Không cho phép** khi được hỏi
+   thông báo. Đợi status **đang phục vụ**, xác nhận Web CMS qua URL cấu hình.
+2. Bấm Home, chuyển sang ứng dụng khác, tắt màn hình 10–30 phút. Mở URL hoặc
+   thực hiện FIDO2 operation, xác nhận server vẫn đáp ứng.
+3. Nếu có ADB, có thể mô phỏng việc thu hồi quyền khi service đang chạy:
+
+   ```sh
+   adb shell pm revoke com.vrtfido android.permission.POST_NOTIFICATIONS
+   adb shell dumpsys activity services com.vrtfido
+   adb logcat -d -s VrtfidoService VrtfidoBoot
+   ```
+
+4. Reboot, mở khóa lần đầu và **không mở app**. Dùng `dumpsys activity services`
+   và Web CMS kiểm tra `BootReceiver` khôi phục daemon dù quyền vẫn bị từ chối.
+5. Bật lại notification qua Settings, tắt/bật service, xác nhận trạng thái thông
+   báo phản ánh đúng **đang khởi động** → **đang phục vụ**. Không có lỗi startup
+   khi đổi quyền.
+
+**Giới hạn:** việc không cấp quyền notification không gây mất quyền Foreground
+Service, nhưng OEM battery saver / Force Stop vẫn có thể dừng hoặc chặn tự chạy.
+Không thể bảo đảm 24/7 trên mọi ROM và mọi tình trạng Doze.
+
 ## Tự khởi động sau khi reboot (sửa trên Android 0.4.2)
 
 - `START_STICKY` **không** có nghĩa là tự chạy sau reboot. `BootReceiver` nhận

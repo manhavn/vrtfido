@@ -85,10 +85,9 @@ class MainActivity : AppCompatActivity() {
     private var startRequested = false
     private val requestNotificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { _ ->
-            if (!startRequested) return@registerForActivityResult
-            // A denied POST_NOTIFICATIONS only hides the ongoing notification; the foreground
-            // service is still allowed to run, so the daemon starts either way.
-            startServiceInForeground()
+            // Notification consent is optional. Update the label, but never start/stop
+            // the daemon from this callback: the service was already started.
+            updateUI(VrtfidoService.isRunning, VrtfidoService.isStarting, VrtfidoService.lastError)
         }
 
     private val statusReceiver = object : BroadcastReceiver() {
@@ -303,12 +302,20 @@ class MainActivity : AppCompatActivity() {
             startRequested = true
             editHost.isEnabled = false
             editPort.isEnabled = false
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            // Start the service while the Activity is visible, BEFORE asking for optional
+            // notification permission. Android 13+ allows FGS without POST_NOTIFICATIONS;
+            // a dismissed/denied dialog must never postpone the listener startup.
+            val serviceStartRequested = startServiceInForeground()
+            if (serviceStartRequested && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                requestNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-                return
+                // Ask at most once; after a refusal the daemon stays silent and the user
+                // can enable notifications later from Android's App Info settings.
+                val prompts = getSharedPreferences("vrtfido_permission_prompts", Context.MODE_PRIVATE)
+                if (!prompts.getBoolean("notification_asked", false)) {
+                    prompts.edit().putBoolean("notification_asked", true).apply()
+                    requestNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
             }
-            startServiceInForeground()
         } else {
             startRequested = false
             ServerSettings.saveDaemonRunning(this, false)
@@ -316,20 +323,22 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun startServiceInForeground() {
+    private fun startServiceInForeground(): Boolean {
         val intent = Intent(this, VrtfidoService::class.java).apply { action = VrtfidoService.ACTION_START }
-        try {
+        return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 startForegroundService(intent)
             } else {
                 startService(intent)
             }
+            true
         } catch (e: RuntimeException) {
-            // Android 12+ can reject a new FGS start while the app is not visible (e.g. a
-            // permission dialog was dismissed after switching apps). Retry on next onResume.
+            // Android/OEM may reject an FGS start for reasons unrelated to notification consent.
+            // Retry when the Activity is opened again; preserve the saved user ON choice.
             startRequested = false
             autoStartAttempted = false
             toast(getString(R.string.service_failed, e.message ?: e.javaClass.simpleName))
+            false
         }
     }
 

@@ -144,8 +144,7 @@ class VrtfidoService : Service() {
                     isRunning = true
                     isStarting = false
                     lastError = null
-                    (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
-                        .notify(NOTIFICATION_ID, buildNotification(binding, starting = false))
+                    refreshForegroundNotification(binding, starting = false)
                     broadcastStatus(true)
 
                     while (isActive && !stopping) {
@@ -160,8 +159,7 @@ class VrtfidoService : Service() {
                     isStarting = true
                     lastError = getString(R.string.server_stopped_unexpectedly)
                     broadcastStatus(false)
-                    (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
-                        .notify(NOTIFICATION_ID, buildNotification(binding, starting = true))
+                    refreshForegroundNotification(binding, starting = true)
                 }
                 error(getString(R.string.server_stopped_unexpectedly))
             } catch (_: CancellationException) {
@@ -273,6 +271,21 @@ class VrtfidoService : Service() {
             setPackage(packageName)
         }
         sendBroadcast(intent)
+    }
+
+    /**
+     * Re-issue the foreground-service notification through the FGS API, not the ordinary
+     * NotificationManager.notify() API. On Android 13+, users may deny POST_NOTIFICATIONS
+     * without revoking the right to run an FGS. A notification update is best-effort: an
+     * OEM notification failure must never abort the Rust server/reconnect watchdog.
+     * The initial startForeground() in onStartCommand is still mandatory and not swallowed.
+     */
+    private fun refreshForegroundNotification(binding: ServerBinding, starting: Boolean) {
+        try {
+            startForeground(NOTIFICATION_ID, buildNotification(binding, starting))
+        } catch (e: RuntimeException) {
+            Log.w("VrtfidoService", "Could not refresh FGS notification; daemon stays active", e)
+        }
     }
 
     private fun createNotificationChannel() {
