@@ -9,6 +9,15 @@ pub mod sensor;
 // configure `/dev/uhid`. The macOS and Windows tray icon is owned by the prompt window.
 #[cfg(feature = "gui")]
 pub mod gui;
+#[cfg(any(feature = "gui", feature = "gui-gpui"))]
+pub(crate) mod gui_api;
+#[cfg(feature = "gui-gpui")]
+pub mod gui_gpui;
+#[cfg(all(
+    any(feature = "gui", feature = "gui-gpui"),
+    any(target_os = "macos", target_os = "windows")
+))]
+pub(crate) mod gui_tray;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod tray;
 pub mod web;
@@ -395,7 +404,8 @@ pub mod jni_bridge {
                 custom
             );
             assert_eq!(
-                fresh.get_app_setting(passkey::SETTING_AAGUID_ACTIVE)
+                fresh
+                    .get_app_setting(passkey::SETTING_AAGUID_ACTIVE)
                     .unwrap()
                     .as_deref(),
                 Some(custom_id)

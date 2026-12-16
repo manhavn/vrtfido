@@ -512,7 +512,10 @@ fn daemon_binary(exe: PathBuf) -> PathBuf {
     let Some(stem) = exe.file_stem().and_then(|stem| stem.to_str()) else {
         return exe;
     };
-    let Some(daemon_stem) = stem.strip_suffix("-gui") else {
+    let Some(daemon_stem) = stem
+        .strip_suffix("-gui-gpui")
+        .or_else(|| stem.strip_suffix("-gui"))
+    else {
         return exe;
     };
 
@@ -743,9 +746,14 @@ mod tests {
         std::fs::create_dir_all(&root).expect("create dir");
         std::fs::write(root.join("vrtfido"), b"").expect("write daemon");
         std::fs::write(root.join("vrtfido-gui"), b"").expect("write client");
+        std::fs::write(root.join("vrtfido-gui-gpui"), b"").expect("write gpui client");
 
         assert_eq!(
             daemon_binary(root.join("vrtfido-gui")),
+            root.join("vrtfido")
+        );
+        assert_eq!(
+            daemon_binary(root.join("vrtfido-gui-gpui")),
             root.join("vrtfido")
         );
         // The daemon's own path is not rewritten, and neither is a name that only looks similar.

@@ -112,26 +112,39 @@ fn gui_client_host(host: &str) -> &str {
     }
 }
 
-/// Starts the prompt window from the sibling `vrtfido-gui` binary.
+fn gui_client_candidates(
+    env_override: Option<std::path::PathBuf>,
+    exe_dir: Option<&std::path::Path>,
+) -> Vec<std::path::PathBuf> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(configured) = env_override.filter(|p| !p.as_os_str().is_empty()) {
+        candidates.push(configured);
+    }
+    if let Some(dir) = exe_dir {
+        candidates.push(dir.join("vrtfido-gui-gpui"));
+        candidates.push(dir.join("vrtfido-gui"));
+    }
+    // Last resort: whatever the package manager put on PATH.
+    candidates.push(std::path::PathBuf::from("vrtfido-gui-gpui"));
+    candidates.push(std::path::PathBuf::from("vrtfido-gui"));
+    candidates
+}
+
+/// Starts the prompt window from the sibling `vrtfido-gui-gpui` binary, falling back to
+/// `vrtfido-gui` (`eframe`) if the GPUI binary is missing or cannot initialize a GPU surface.
 ///
 /// The window is a separate process so the daemon links no windowing stack: a host without a
-/// display or OpenGL driver cannot run the client, which is what lets one package serve both a
+/// display or GPU driver cannot run the client, which is what lets one package serve both a
 /// desktop and a headless server. `tray` travels to the client because on macOS and Windows the
 /// tray icon lives in that process - it owns the menu-bar / notification-area APIs together with
 /// the event loop they need. Returns the running child, `None` when it cannot run.
 fn spawn_gui_client(host: &str, port: u16, tray: bool) -> Option<std::process::Child> {
-    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(configured) = std::env::var("VRTFIDO_GUI_BIN") {
-        candidates.push(std::path::PathBuf::from(configured));
-    }
-    if let Some(dir) = std::env::current_exe()
+    let env_override = std::env::var("VRTFIDO_GUI_BIN")
         .ok()
-        .and_then(|exe| exe.parent().map(|parent| parent.to_path_buf()))
-    {
-        candidates.push(dir.join("vrtfido-gui"));
-    }
-    // Last resort: whatever the package manager put on PATH.
-    candidates.push(std::path::PathBuf::from("vrtfido-gui"));
+        .map(std::path::PathBuf::from);
+    let current_exe = std::env::current_exe().ok();
+    let exe_dir = current_exe.as_deref().and_then(|exe| exe.parent());
+    let candidates = gui_client_candidates(env_override, exe_dir);
 
     for candidate in candidates {
         let mut command = Command::new(&candidate);
@@ -153,25 +166,21 @@ fn spawn_gui_client(host: &str, port: u16, tray: bool) -> Option<std::process::C
             }
         };
 
-        // A client that finds no display (or no usable OpenGL surface) exits immediately: report
-        // that once instead of holding a dead handle for the rest of the run.
+        // A client that finds no display (or no usable GPU/GL surface) exits immediately: log and
+        // try the next candidate (e.g. eframe fallback) before declaring the host headless.
         std::thread::sleep(std::time::Duration::from_millis(500));
         match child.try_wait() {
             Ok(Some(status)) => {
                 println!(
-                    "[GUI] Prompt window unavailable ({} exited with {}); continuing headless.",
+                    "[GUI] Prompt window candidate {} exited early ({}); trying fallback.",
                     candidate.display(),
                     status
                 );
-                println!(
-                    "[GUI] The window needs a display, a GL driver and libxkbcommon (libxkbcommon-x11 on X11); the daemon and the Web CMS on port {} keep working without it.",
-                    port
-                );
-                return None;
             }
             _ => {
                 println!(
-                    "[GUI] Native GUI prompt window started (pid {}).",
+                    "[GUI] Native GUI prompt window started via {} (pid {}).",
+                    candidate.display(),
                     child.id()
                 );
                 return Some(child);
@@ -179,7 +188,10 @@ fn spawn_gui_client(host: &str, port: u16, tray: bool) -> Option<std::process::C
         }
     }
 
-    println!("[GUI] vrtfido-gui not found; continuing headless.");
+    println!(
+        "[GUI] Prompt window unavailable (checked vrtfido-gui-gpui and vrtfido-gui); continuing headless on port {}.",
+        port
+    );
     None
 }
 
@@ -225,10 +237,87 @@ fn stop_gui_client(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+/// Toggle/query the already-running local daemon without stopping its services.
+fn authenticator_cli_http(port: u16, enabled: Option<bool>) -> Result<bool, String> {
+    use std::io::{Read, Write};
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::time::Duration;
+    let addr = ("127.0.0.1", port)
+        .to_socket_addrs()
+        .map_err(|e| e.to_string())?
+        .next()
+        .ok_or("No loopback address")?;
+    let mut stream =
+        TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|e| e.to_string())?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .map_err(|e| e.to_string())?;
+    let body = enabled
+        .map(|v| format!("{{\"enabled\":{v}}}"))
+        .unwrap_or_default();
+    let method = if enabled.is_some() { "POST" } else { "GET" };
+    let request = format!("{method} /api/authenticator HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .map_err(|e| e.to_string())?;
+    let payload = response
+        .split("\r\n\r\n")
+        .nth(1)
+        .ok_or("Invalid daemon response")?;
+    let value: serde_json::Value = serde_json::from_str(payload).map_err(|e| e.to_string())?;
+    value
+        .get("data")
+        .and_then(|v| v.get("enabled"))
+        .and_then(|v| v.as_bool())
+        .ok_or_else(|| format!("Daemon error: {payload}"))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1. Parse CLI arguments & environment variables
     let args: Vec<String> = std::env::args().collect();
+    if let Some(command) = args
+        .get(1)
+        .map(String::as_str)
+        .filter(|v| matches!(*v, "enable" | "disable" | "status"))
+    {
+        let port = args
+            .windows(2)
+            .find(|v| v[0] == "--port" || v[0] == "-p")
+            .and_then(|v| v[1].parse::<u16>().ok())
+            .or_else(|| {
+                args.iter().find_map(|a| {
+                    a.strip_prefix("--port=")
+                        .or_else(|| a.strip_prefix("-p="))
+                        .and_then(|v| v.parse::<u16>().ok())
+                })
+            })
+            .or_else(|| {
+                std::env::var("PORT")
+                    .ok()
+                    .and_then(|p| p.parse::<u16>().ok())
+            })
+            .unwrap_or(10209);
+        let requested = match command {
+            "enable" => Some(true),
+            "disable" => Some(false),
+            _ => None,
+        };
+        match authenticator_cli_http(port, requested) {
+            Ok(enabled) => {
+                println!(
+                    "VrtFido authenticator: {} (daemon running)",
+                    if enabled { "enabled" } else { "disabled" }
+                );
+                return Ok(());
+            }
+            Err(e) => return Err(format!("Cannot contact daemon on port {port}: {e}").into()),
+        }
+    }
     let show_help = args.iter().any(|a| a == "--help" || a == "-h");
     let check_quit = args
         .iter()
@@ -484,6 +573,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("============================================================");
         println!("Usage: vrtfido [OPTIONS]\n");
         println!("Options:");
+        println!(
+            "  enable | disable | status      Toggle/query authenticator without stopping daemon"
+        );
         println!("      --daemon, -b              Run application in background (daemon mode)");
         println!(
             "  -q, --quit, --stop            Stop running vrtfido process (foreground or daemon)"
@@ -695,7 +787,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // for an uninitialized database; do not silently overwrite a saved choice.
     let active_profile = if check_clean_logs.is_none() && export_file.is_none() {
         match db.get_app_setting(passkey::SETTING_AAGUID_ACTIVE) {
-            Ok(Some(_)) => passkey::apply_active_profile_from_db(&db),
+            Ok(Some(_)) => {
+                let saved = passkey::try_load_active_profile_from_db(&db)
+                    .map_err(|err| format!("Cannot restore AAGUID selection: {err}"))?
+                    .expect("saved profile exists");
+                passkey::set_aaguid_profile(saved);
+                saved
+            }
             Ok(None) => {
                 if let Some(profile) = explicit_profile {
                     passkey::set_aaguid_profile(profile);
@@ -971,7 +1069,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 8. Start the StatusNotifier tray item on Linux, where it needs no window at all.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let _tray_handle = if !no_tray {
-        tray::spawn_tray(port, uhid_enabled).await
+        tray::spawn_tray(db.clone(), port, uhid_enabled).await
     } else {
         println!("[TRAY] System tray disabled (--no-tray)");
         None
@@ -1038,5 +1136,23 @@ mod tests {
         assert_eq!(gui_client_host("0.0.0.0"), "127.0.0.1");
         assert_eq!(gui_client_host("::"), "::1");
         assert_eq!(gui_client_host("192.168.1.5"), "192.168.1.5");
+    }
+
+    #[test]
+    fn gui_client_candidates_prefer_gpui_with_eframe_fallback() {
+        let dir = std::path::Path::new("/opt/vrtfido/bin");
+        assert_eq!(
+            gui_client_candidates(None, Some(dir)),
+            vec![
+                dir.join("vrtfido-gui-gpui"),
+                dir.join("vrtfido-gui"),
+                std::path::PathBuf::from("vrtfido-gui-gpui"),
+                std::path::PathBuf::from("vrtfido-gui"),
+            ]
+        );
+        assert_eq!(
+            gui_client_candidates(Some(std::path::PathBuf::from("/custom/gui")), Some(dir))[0],
+            std::path::PathBuf::from("/custom/gui")
+        );
     }
 }

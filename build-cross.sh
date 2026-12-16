@@ -56,10 +56,10 @@ esac
 if [[ "$HOST_KIND" == "macos" ]]; then
   export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
 fi
-# The prompt window is a second binary (`vrtfido-gui`) inside the `gnu` packages, so one
-# build produces the daemon and its window together. The static `musl` packages stay
-# CLI-only: they target servers and containers, where a window has no display to open on.
+# Desktop packages carry `vrtfido`, `vrtfido-gui-gpui` (primary GPUI client), and `vrtfido-gui`
+# (eframe fallback); the static `musl` packages stay CLI-only for servers and containers.
 GUI_BIN_NAME="vrtfido-gui"
+GPUI_BIN_NAME="vrtfido-gui-gpui"
 LINUX_TARGETS="x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl"
 # x86_64 uses the MSVC ABI, which is the flavour mise prefers in a Windows asset name, and it
 # links the C runtime statically so the Visual C++ redistributable is not a prerequisite.
@@ -277,6 +277,70 @@ CROSS_RUSTFLAGS="${RUSTFLAGS:-}"
 # raises the minimum every user needs, and the floor is what the release notes promise.
 GLIBC_FLOOR="${GLIBC_FLOOR:-2.17}"
 
+prepare_linux_gpui_link_dir() {
+  local target="$1" multiarch="" dir freetype_so="" xkb_so="" link_dir=""
+  case "$target" in
+    x86_64-unknown-linux-gnu) multiarch="x86_64-linux-gnu" ;;
+    aarch64-unknown-linux-gnu) multiarch="aarch64-linux-gnu" ;;
+    *) return 1 ;;
+  esac
+
+  local search_dirs=("/usr/lib/${multiarch}" "/lib/${multiarch}")
+  [[ "$target" == "x86_64-unknown-linux-gnu" ]] && search_dirs+=("/usr/lib64")
+
+  for dir in "${search_dirs[@]}"; do
+    [[ -d "$dir" ]] || continue
+    if [[ -z "$freetype_so" ]]; then
+      if [[ -e "$dir/libfreetype.so.6" ]]; then
+        freetype_so="$(readlink -f "$dir/libfreetype.so.6" || true)"
+      elif [[ -e "$dir/libfreetype.so" ]]; then
+        freetype_so="$(readlink -f "$dir/libfreetype.so" || true)"
+      fi
+    fi
+    if [[ -z "$xkb_so" ]]; then
+      if [[ -e "$dir/libxkbcommon.so.0" ]]; then
+        xkb_so="$(readlink -f "$dir/libxkbcommon.so.0" || true)"
+      elif [[ -e "$dir/libxkbcommon.so" ]]; then
+        xkb_so="$(readlink -f "$dir/libxkbcommon.so" || true)"
+      fi
+    fi
+  done
+
+  if [[ -z "$freetype_so" || -z "$xkb_so" ]]; then
+    return 1
+  fi
+
+  link_dir="$(mktemp -d "${TMPDIR:-/tmp}/vrtfido-gpui-libs.XXXXXX")"
+  ln -sf "$freetype_so" "$link_dir/libfreetype.so"
+  ln -sf "$xkb_so" "$link_dir/libxkbcommon.so"
+  echo "$link_dir"
+}
+
+prepare_mingw_windres_shim() {
+  local target="$1" arch="${1%%-*}" tool shim_dir=""
+  tool="${arch}-w64-mingw32-windres"
+  if have "$tool" || ! have llvm-windres; then
+    return 0
+  fi
+  shim_dir="$(mktemp -d "${TMPDIR:-/tmp}/vrtfido-windres.XXXXXX")"
+  cat > "$shim_dir/$tool" <<'EOF'
+#!/usr/bin/env bash
+exec llvm-windres "$@"
+EOF
+  chmod +x "$shim_dir/$tool"
+  echo "$shim_dir"
+}
+
+windows_gpui_shaders_ready() {
+  if [[ -n "${GPUI_SHADERS_DIR:-}" && -d "${GPUI_SHADERS_DIR}" ]]; then
+    return 0
+  fi
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 echo ""
 echo "Targets to build: ${BUILD_TARGETS[*]}"
 echo "------------------------------------------------------------"
@@ -290,6 +354,7 @@ for target in "${BUILD_TARGETS[@]}"; do
   # Automatically add target to rustup if missing
   rustup target add "$target" >/dev/null 2>&1 || true
 
+  gpui_built=0
   case "$target" in
     *apple-ios*)
       # An iOS app is a separate project (a credential provider extension), not another row in
@@ -325,7 +390,22 @@ for target in "${BUILD_TARGETS[@]}"; do
       # are not part of the package, so every object in them reports "cannot use debug info". It
       # says nothing about this crate, and there is no way to ship those files.
       export RUSTFLAGS="$CROSS_RUSTFLAGS -C target-feature=+crt-static -C link-arg=/ignore:4099"
-      cargo xwin build --release --features gui --target "$target"
+      cargo xwin build --release --bin "$BIN_NAME" --target "$target"
+      cargo xwin build --release --features gui --bin "$GUI_BIN_NAME" --target "$target"
+      if windows_gpui_shaders_ready; then
+        if cargo xwin build --release --features gui-gpui --bin "$GPUI_BIN_NAME" --target "$target"; then
+          gpui_built=1
+        elif [[ "${GPUI_STRICT:-0}" == "1" ]]; then
+          exit 1
+        else
+          echo "[WARN] Skipping $GPUI_BIN_NAME for $target; packaging eframe fallback $GUI_BIN_NAME." >&2
+        fi
+      elif [[ "${GPUI_STRICT:-0}" == "1" ]]; then
+        echo "error: Windows release D3D11 shaders require fxc.exe on Windows or GPUI_SHADERS_DIR for $target ($GPUI_BIN_NAME)." >&2
+        exit 1
+      else
+        echo "[WARN] Skipping $GPUI_BIN_NAME for $target (Windows release D3D11 shaders require fxc.exe on Windows or GPUI_SHADERS_DIR); packaging eframe fallback $GUI_BIN_NAME." >&2
+      fi
       ;;
     *windows*gnullvm*)
       # Rust passes `-nolibc --unwindlib=libunwind -static-libgcc` for windows-gnullvm, which
@@ -334,7 +414,25 @@ for target in "${BUILD_TARGETS[@]}"; do
       # bundled libunwind (importing only built-in Windows DLLs), and `-A linker_messages`
       # suppresses zig's toolchain-only `-O1` and libunwind redeclaration notices.
       export RUSTFLAGS="$CROSS_RUSTFLAGS -A linker_messages -C link-arg=-lunwind"
-      cargo zigbuild --release --features gui --target "$target"
+      cargo zigbuild --release --bin "$BIN_NAME" --target "$target"
+      cargo zigbuild --release --features gui --bin "$GUI_BIN_NAME" --target "$target"
+      if windows_gpui_shaders_ready; then
+        windres_shim_dir="$(prepare_mingw_windres_shim "$target" || true)"
+        if PATH="${windres_shim_dir:+${windres_shim_dir}:}$PATH" cargo zigbuild --release --features gui-gpui --bin "$GPUI_BIN_NAME" --target "$target"; then
+          gpui_built=1
+        elif [[ "${GPUI_STRICT:-0}" == "1" ]]; then
+          [[ -n "$windres_shim_dir" ]] && rm -rf "$windres_shim_dir"
+          exit 1
+        else
+          echo "[WARN] Skipping $GPUI_BIN_NAME for $target; packaging eframe fallback $GUI_BIN_NAME." >&2
+        fi
+        [[ -n "$windres_shim_dir" ]] && rm -rf "$windres_shim_dir"
+      elif [[ "${GPUI_STRICT:-0}" == "1" ]]; then
+        echo "error: Windows release D3D11 shaders require fxc.exe on Windows or GPUI_SHADERS_DIR for $target ($GPUI_BIN_NAME)." >&2
+        exit 1
+      else
+        echo "[WARN] Skipping $GPUI_BIN_NAME for $target (Windows release D3D11 shaders require fxc.exe on Windows or GPUI_SHADERS_DIR); packaging eframe fallback $GUI_BIN_NAME." >&2
+      fi
       ;;
     *windows*)
       # gnu / gnullvm: zig carries compiler, assembler and linker, so this flavour needs no
@@ -345,7 +443,25 @@ for target in "${BUILD_TARGETS[@]}"; do
       # this crate. It describes the toolchain, so only that lint is allowed - the same allowance
       # build-android.sh makes for the same reason.
       export RUSTFLAGS="$CROSS_RUSTFLAGS -A linker_messages"
-      cargo zigbuild --release --features gui --target "$target"
+      cargo zigbuild --release --bin "$BIN_NAME" --target "$target"
+      cargo zigbuild --release --features gui --bin "$GUI_BIN_NAME" --target "$target"
+      if windows_gpui_shaders_ready; then
+        windres_shim_dir="$(prepare_mingw_windres_shim "$target" || true)"
+        if PATH="${windres_shim_dir:+${windres_shim_dir}:}$PATH" cargo zigbuild --release --features gui-gpui --bin "$GPUI_BIN_NAME" --target "$target"; then
+          gpui_built=1
+        elif [[ "${GPUI_STRICT:-0}" == "1" ]]; then
+          [[ -n "$windres_shim_dir" ]] && rm -rf "$windres_shim_dir"
+          exit 1
+        else
+          echo "[WARN] Skipping $GPUI_BIN_NAME for $target; packaging eframe fallback $GUI_BIN_NAME." >&2
+        fi
+        [[ -n "$windres_shim_dir" ]] && rm -rf "$windres_shim_dir"
+      elif [[ "${GPUI_STRICT:-0}" == "1" ]]; then
+        echo "error: Windows release D3D11 shaders require fxc.exe on Windows or GPUI_SHADERS_DIR for $target ($GPUI_BIN_NAME)." >&2
+        exit 1
+      else
+        echo "[WARN] Skipping $GPUI_BIN_NAME for $target (Windows release D3D11 shaders require fxc.exe on Windows or GPUI_SHADERS_DIR); packaging eframe fallback $GUI_BIN_NAME." >&2
+      fi
       ;;
     *musl*)
       # A musl build additionally drops `cdylib` (only the Android JNI library needs that crate type
@@ -360,11 +476,28 @@ for target in "${BUILD_TARGETS[@]}"; do
       cargo zigbuild --release --no-default-features --target "$target"
       ;;
     *)
-      # Linux `gnu`: the daemon together with the prompt window, for a desktop host. Same
-      # `-A linker_messages` as the other zig-linked targets: rustc hands zig's LLD a `-Wl,-O1`
-      # that LLD reports as deprecated, and that line is not about this crate.
+      # Linux `gnu`: build the headless daemon separately, then eframe fallback and GPUI primary.
       export RUSTFLAGS="$CROSS_RUSTFLAGS -A linker_messages"
-      cargo zigbuild --release --features gui --target "${target}.${GLIBC_FLOOR}"
+      cargo zigbuild --release --bin "$BIN_NAME" --target "${target}.${GLIBC_FLOOR}"
+      cargo zigbuild --release --features gui --bin "$GUI_BIN_NAME" --target "${target}.${GLIBC_FLOOR}"
+      gpui_link_dir="$(prepare_linux_gpui_link_dir "$target" || true)"
+      if [[ -n "$gpui_link_dir" ]]; then
+        if RUSTFLAGS="$CROSS_RUSTFLAGS -A linker_messages -L native=$gpui_link_dir" \
+          cargo zigbuild --release --features gui-gpui --bin "$GPUI_BIN_NAME" --target "${target}.${GLIBC_FLOOR}"; then
+          gpui_built=1
+        elif [[ "${GPUI_STRICT:-0}" == "1" ]]; then
+          rm -rf "$gpui_link_dir"
+          exit 1
+        else
+          echo "[WARN] Skipping $GPUI_BIN_NAME for $target; packaging eframe fallback $GUI_BIN_NAME." >&2
+        fi
+        rm -rf "$gpui_link_dir"
+      elif [[ "${GPUI_STRICT:-0}" == "1" ]]; then
+        echo "error: Missing target-arch libfreetype/libxkbcommon sysroot for $target ($GPUI_BIN_NAME)." >&2
+        exit 1
+      else
+        echo "[WARN] Skipping $GPUI_BIN_NAME for $target (missing target-arch libfreetype/libxkbcommon sysroot); packaging eframe fallback $GUI_BIN_NAME." >&2
+      fi
       ;;
   esac
 
@@ -381,13 +514,22 @@ for target in "${BUILD_TARGETS[@]}"; do
   # run it and stays headless where it cannot, so one package serves both a desktop and a
   # server.
   stage_bins=("$target_dist/${BIN_NAME}${ext}")
+  packaged_names=("${BIN_NAME}${ext}")
   case "$target" in
     *musl*) ;;
     *)
+      if [[ "$gpui_built" == "1" ]]; then
+        gpui_src="$ROOT/target/$target/release/${GPUI_BIN_NAME}${ext}"
+        [[ -f "$gpui_src" ]] || { echo "error: GPUI binary not found at: $gpui_src" >&2; exit 1; }
+        cp -f "$gpui_src" "$target_dist/"
+        stage_bins+=("$target_dist/${GPUI_BIN_NAME}${ext}")
+        packaged_names+=("${GPUI_BIN_NAME}${ext}")
+      fi
       gui_src="$ROOT/target/$target/release/${GUI_BIN_NAME}${ext}"
       [[ -f "$gui_src" ]] || { echo "error: GUI binary not found at: $gui_src" >&2; exit 1; }
       cp -f "$gui_src" "$target_dist/"
       stage_bins+=("$target_dist/${GUI_BIN_NAME}${ext}")
+      packaged_names+=("${GUI_BIN_NAME}${ext}")
       ;;
   esac
 
@@ -427,7 +569,7 @@ PY
   fi
   mv -f "$archive" "${archive}.sha256" "$RELEASES/"
   built+=("$target")
-  echo "    [+] Package completed: $RELEASES/$(basename "$archive")"
+  echo "    [+] Package completed: $RELEASES/$(basename "$archive") (${packaged_names[*]})"
 done
 
 echo ""

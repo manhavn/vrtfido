@@ -30,6 +30,12 @@ async function callHttpApi(type, options) {
     endpoint = `${baseUrl}/api/status`;
     method = "GET";
     body = undefined;
+  } else if (type === "AUTHENTICATOR_GET") {
+    endpoint = `${baseUrl}/api/authenticator`;
+    method = "GET";
+    body = undefined;
+  } else if (type === "AUTHENTICATOR_SET") {
+    endpoint = `${baseUrl}/api/authenticator`;
   } else if (type === "CREDENTIALS_LIST") {
     endpoint = `${baseUrl}/api/credentials`;
     method = "GET";

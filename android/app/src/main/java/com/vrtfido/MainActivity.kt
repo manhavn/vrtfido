@@ -45,6 +45,8 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var tvStatus: TextView
     private lateinit var switchService: MaterialSwitch
+    private lateinit var switchAuthenticator: MaterialSwitch
+    private var authenticatorToggleBusy = false
     private lateinit var editHost: EditText
     private lateinit var editPort: EditText
     private lateinit var editDatabase: EditText
@@ -102,6 +104,7 @@ class MainActivity : AppCompatActivity() {
 
         tvStatus = findViewById(R.id.tv_status)
         switchService = findViewById(R.id.switch_service)
+        switchAuthenticator = findViewById(R.id.switch_authenticator)
         btnOpenWeb = findViewById(R.id.btn_open_web)
         btnSettings = findViewById(R.id.btn_settings)
         btnExport = findViewById(R.id.btn_export)
@@ -147,6 +150,7 @@ class MainActivity : AppCompatActivity() {
         btnToggleDatabase.setOnClickListener { toggleDatabaseVisibility() }
 
         switchService.setOnCheckedChangeListener { _, checked -> toggleDaemon(checked) }
+        switchAuthenticator.setOnCheckedChangeListener { _, checked -> toggleAuthenticator(checked) }
 
         btnOpenWeb.setOnClickListener {
             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(ServerSettings.load(this).localUrl)))
@@ -422,6 +426,53 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun setSwitchAuthenticatorChecked(checked: Boolean) {
+        if (switchAuthenticator.isChecked == checked) return
+        switchAuthenticator.setOnCheckedChangeListener(null)
+        switchAuthenticator.isChecked = checked
+        switchAuthenticator.setOnCheckedChangeListener { _, value -> toggleAuthenticator(value) }
+    }
+
+    private fun toggleAuthenticator(checked: Boolean) {
+        if (!VrtfidoService.isRunning) {
+            setSwitchAuthenticatorChecked(!checked)
+            toast(getString(R.string.daemon_required))
+            return
+        }
+        authenticatorToggleBusy = true
+        switchAuthenticator.isEnabled = false
+        activityScope.launch {
+            try {
+                val updated = withContext(Dispatchers.IO) {
+                    VrtfidoClient.setAuthenticatorEnabled(this@MainActivity, checked)
+                }
+                if (updated != null) {
+                    setSwitchAuthenticatorChecked(updated)
+                } else {
+                    setSwitchAuthenticatorChecked(!checked)
+                    toast(getString(R.string.authenticator_toggle_failed))
+                }
+            } finally {
+                authenticatorToggleBusy = false
+                val running = VrtfidoService.isRunning
+                switchAuthenticator.isEnabled = running
+                switchAuthenticator.alpha = if (running) 1.0f else 0.5f
+            }
+        }
+    }
+
+    private fun refreshAuthenticatorSwitch() {
+        if (!VrtfidoService.isRunning || authenticatorToggleBusy) return
+        activityScope.launch {
+            val enabled = withContext(Dispatchers.IO) {
+                VrtfidoClient.getAuthenticatorEnabled(this@MainActivity)
+            } ?: return@launch
+            if (!authenticatorToggleBusy) {
+                setSwitchAuthenticatorChecked(enabled)
+            }
+        }
+    }
+
     private fun startPollingStatus() {
         pollJob?.cancel()
         pollJob = activityScope.launch {
@@ -430,6 +481,9 @@ class MainActivity : AppCompatActivity() {
                 // (Doze, OEM throttling, slow DB, network handoff) must not flip the ON switch
                 // or erase the user's persisted request to keep the server running.
                 updateUI(VrtfidoService.isRunning, VrtfidoService.isStarting, VrtfidoService.lastError)
+                if (VrtfidoService.isRunning) {
+                    refreshAuthenticatorSwitch()
+                }
                 delay(2000)
             }
         }
@@ -492,6 +546,8 @@ class MainActivity : AppCompatActivity() {
         btnImport.isEnabled = running
         btnExport.alpha = if (running) 1.0f else 0.5f
         btnImport.alpha = if (running) 1.0f else 0.5f
+        switchAuthenticator.isEnabled = running && !authenticatorToggleBusy
+        switchAuthenticator.alpha = if (running) 1.0f else 0.5f
     }
 
     private fun exportDatabase(target: Uri) {

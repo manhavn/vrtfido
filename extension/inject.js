@@ -139,6 +139,10 @@
   // Hook navigator.credentials.create
   navigator.credentials.create = async function (options) {
     if (options && options.publicKey) {
+      try {
+        const state = await sendToExt("AUTHENTICATOR_GET", {});
+        if (!state || !state.result || state.result.enabled !== true) return originalCreate(options);
+      } catch (_) { return originalCreate(options); }
       console.log("[VrtFido] Intercepted navigator.credentials.create() call:", options);
       try {
         const pk = options.publicKey;
@@ -215,6 +219,10 @@
   // Hook navigator.credentials.get
   navigator.credentials.get = async function (options) {
     if (options && options.publicKey) {
+      try {
+        const state = await sendToExt("AUTHENTICATOR_GET", {});
+        if (!state || !state.result || state.result.enabled !== true) return originalGet(options);
+      } catch (_) { return originalGet(options); }
       console.log("[VrtFido] Intercepted navigator.credentials.get() call:", options);
       try {
         const pk = options.publicKey;

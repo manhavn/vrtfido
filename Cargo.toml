@@ -1,6 +1,6 @@
 [package]
 name = "vrtfido"
-version = "0.4.3"
+version = "0.4.4"
 edition = "2021"
 
 [lib]
@@ -25,6 +25,11 @@ path = "src/main.rs"
 name = "vrtfido-gui"
 path = "src/gui_main.rs"
 required-features = ["gui"]
+
+[[bin]]
+name = "vrtfido-gui-gpui"
+path = "src/gui_gpui_main.rs"
+required-features = ["gui-gpui"]
 
 [dependencies]
 ciborium = "0.2"
@@ -70,6 +75,7 @@ eframe = { version = "0.36.2", optional = true, default-features = false, featur
 # window icon want. The daemon and the Android library never link either.
 ureq = { version = "2", optional = true, features = ["json"] }
 image = { version = "0.25.10", default-features = false, features = ["png"], optional = true }
+gpui-kit = { version = "1", optional = true, default-features = false, features = ["gpui-pre", "component", "assets", "web-threads"] }
 
 # The StatusNotifierItem tray is D-Bus, so `ksni` is linked only where it exists: Linux and
 # Android (the daemon's tray, and the library's copy of it). macOS and Windows render their tray
@@ -114,3 +120,4 @@ default = ["secure-keyring"]
 secure-keyring = ["dep:keyring"]
 jni-bridge = ["dep:jni"]
 gui = ["dep:eframe", "dep:ureq", "dep:image"]
+gui-gpui = ["dep:gpui-kit", "dep:ureq", "dep:image"]

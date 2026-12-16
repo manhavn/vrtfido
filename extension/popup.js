@@ -8,6 +8,10 @@ const btnLangVi = document.getElementById("btnLangVi");
 const btnLangEn = document.getElementById("btnLangEn");
 const btnExpandTab = document.getElementById("btnExpandTab");
 const btnRefreshStatus = document.getElementById("btnRefreshStatus");
+const authenticatorToggle = document.getElementById("authenticatorToggle");
+const txtAuthToggleTitle = document.getElementById("txtAuthToggleTitle");
+const txtAuthToggleDesc = document.getElementById("txtAuthToggleDesc");
+const txtAuthToggleState = document.getElementById("txtAuthToggleState");
 const statusBadge = document.getElementById("statusBadge");
 const statusDot = document.getElementById("statusDot");
 const statusText = document.getElementById("statusText");
@@ -124,7 +128,12 @@ const TRANSLATIONS = {
     helpStep2: "Chạy máy chủ ở chế độ nền:",
     helpStep3: "Giữ Host 127.0.0.1 · Port 10209 rồi bấm “Lưu cấu hình”.",
     helpNote: "Ubuntu: chỉ cần khi chạy `vrtfido --uhid` (thiết bị FIDO2 ảo) — cấp quyền /dev/uhid một lần để tránh hỏi mật khẩu:",
-    helpOpenBtn: "Mở GitHub — hướng dẫn đầy đủ"
+    helpOpenBtn: "Mở GitHub — hướng dẫn đầy đủ",
+    authToggleTitle: "Trình xác thực VrtFido",
+    authToggleDesc: "Chặn và xử lý yêu cầu Passkey trên trình duyệt",
+    authOn: "BẬT",
+    authOff: "TẮT",
+    authToggleLabel: "Bật/tắt trình xác thực VrtFido"
   },
   en: {
     securityWarning: "⚠️ SECURITY WARNING — THIS APP IS FOR SECURITY PROFESSIONALS ONLY AND IS NOT FOR GENERAL USE. Using it or granting it permissions can get every account it stores stolen, permanently and unrecoverably. Delete it now and move to a trusted password manager. We accept no responsibility if your accounts are stolen.",
@@ -182,12 +191,18 @@ const TRANSLATIONS = {
     helpStep2: "Run the server in the background:",
     helpStep3: "Keep Host 127.0.0.1 · Port 10209, then click “Save Settings”.",
     helpNote: "Ubuntu: needed only when running `vrtfido --uhid` (virtual FIDO2 device) — grant /dev/uhid access once to avoid password prompts:",
-    helpOpenBtn: "Open GitHub — full instructions"
+    helpOpenBtn: "Open GitHub — full instructions",
+    authToggleTitle: "VrtFido Authenticator",
+    authToggleDesc: "Intercept browser passkey requests",
+    authOn: "ON",
+    authOff: "OFF",
+    authToggleLabel: "Toggle VrtFido authenticator"
   }
 };
 
 let currentLang = "en";
 let allCredentials = [];
+let authenticatorEnabled = true;
 
 function t(key, ...args) {
   const dict = TRANSLATIONS[currentLang] || TRANSLATIONS.en;
@@ -255,7 +270,21 @@ function applyLanguage(lang) {
   if (txtHelpNote) txtHelpNote.textContent = t("helpNote");
   if (txtHelpOpenBtn) txtHelpOpenBtn.textContent = t("helpOpenBtn");
   if (btnOpenGitHub) btnOpenGitHub.title = t("helpOpenBtn");
+  if (txtAuthToggleTitle) txtAuthToggleTitle.textContent = t("authToggleTitle");
+  if (txtAuthToggleDesc) txtAuthToggleDesc.textContent = t("authToggleDesc");
+  renderAuthenticatorToggle();
   document.title = "VrtFido Passkey CMS - " + t("tagline");
+}
+
+function renderAuthenticatorToggle() {
+  if (!authenticatorToggle) return;
+  authenticatorToggle.classList.toggle("is-on", authenticatorEnabled);
+  authenticatorToggle.classList.toggle("is-off", !authenticatorEnabled);
+  authenticatorToggle.setAttribute("aria-checked", authenticatorEnabled ? "true" : "false");
+  authenticatorToggle.setAttribute("aria-label", t("authToggleLabel"));
+  if (txtAuthToggleState) {
+    txtAuthToggleState.textContent = t(authenticatorEnabled ? "authOn" : "authOff");
+  }
 }
 function computeBaseUrl() {
   const proto = protoSelect.value || "http";
@@ -292,16 +321,20 @@ async function refreshStatus() {
 
   try {
     const status = await callExtApi("STATUS");
+    authenticatorEnabled = status.authenticator_enabled !== false;
+    renderAuthenticatorToggle();
+    authenticatorToggle.disabled = false;
     statusBadge.className = "status-badge status-online";
     statusDot.classList.remove("pulsing");
     statusText.textContent = t("online", computeBaseUrl());
 
     valCredsCount.textContent = status ? `${status.credentials_count || 0}` : "--";
-    valVersion.textContent = status ? (status.version || "v0.4.3") : "--";
+    valVersion.textContent = status ? (status.version || "v0.4.4") : "--";
 
     const hasSensor = status && (status.usb_sensor_connected || status.uhid_connected);
     valSensorStatus.textContent = hasSensor ? t("sensorOk") : t("sensorNone");
   } catch (err) {
+    authenticatorToggle.disabled = true;
     statusBadge.className = "status-badge status-offline";
     statusDot.classList.remove("pulsing");
     statusText.textContent = t("offline");
@@ -580,4 +613,18 @@ importFileInput.addEventListener("change", (e) => {
     }
   };
   reader.readAsText(file);
+});
+
+authenticatorToggle.addEventListener("click", async () => {
+  const next = !authenticatorEnabled;
+  authenticatorToggle.disabled = true;
+  try {
+    await callExtApi("AUTHENTICATOR_SET", { enabled: next });
+    authenticatorEnabled = next;
+    renderAuthenticatorToggle();
+  } catch (error) {
+    console.error("Toggle failed:", error);
+  } finally {
+    refreshStatus();
+  }
 });

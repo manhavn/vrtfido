@@ -44,6 +44,44 @@ object VrtfidoClient {
         }
     }
 
+    /** Queries whether the VrtFido authenticator is enabled, or null if unreachable. */
+    fun getAuthenticatorEnabled(context: Context): Boolean? {
+        val req = Request.Builder().url("${baseUrl(context)}/api/authenticator").get().build()
+        return try {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val body = resp.body?.string() ?: return null
+                val root = JSONObject(body)
+                if (!root.optBoolean("success", false)) return null
+                val data = root.optJSONObject("data") ?: return null
+                if (data.has("enabled")) data.optBoolean("enabled") else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** Updates the VrtFido authenticator enabled flag and returns the resulting state, or null on error. */
+    fun setAuthenticatorEnabled(context: Context, enabled: Boolean): Boolean? {
+        val payload = JSONObject().put("enabled", enabled)
+        val req = Request.Builder()
+            .url("${baseUrl(context)}/api/authenticator")
+            .post(payload.toString().toRequestBody(JSON_MEDIA))
+            .build()
+        return try {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val body = resp.body?.string() ?: return null
+                val root = JSONObject(body)
+                if (!root.optBoolean("success", false)) return null
+                val data = root.optJSONObject("data") ?: return null
+                if (data.has("enabled")) data.optBoolean("enabled") else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun getCandidates(context: Context, rpId: String, allowCredentials: List<String> = emptyList()): List<CandidateAccount> {
         val json = JSONObject().apply {
             put("rp_id", rpId)

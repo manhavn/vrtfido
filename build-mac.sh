@@ -23,6 +23,7 @@ fi
 PROJECT_NAME="vrtfido"
 BIN_NAME="vrtfido"
 GUI_BIN_NAME="vrtfido-gui"
+GPUI_BIN_NAME="vrtfido-gui-gpui"
 DEFAULT_TARGETS="aarch64-apple-darwin,x86_64-apple-darwin"
 TARGETS_CSV="${TARGETS:-$DEFAULT_TARGETS}"
 
@@ -90,23 +91,27 @@ for target in "${BUILD_TARGETS[@]}"; do
     rustup target add "$target" >/dev/null 2>&1 || true
   fi
 
-  # Build daemon and GUI prompt window
-  cargo build --release --features gui --target "$target"
+  # Build headless daemon, primary GPUI prompt window, and eframe fallback separately
+  cargo build --release --bin "$BIN_NAME" --target "$target"
+  cargo build --release --features gui --bin "$GUI_BIN_NAME" --target "$target"
+  cargo build --release --features gui-gpui --bin "$GPUI_BIN_NAME" --target "$target"
 
   src="$ROOT/target/$target/release/${BIN_NAME}"
   gui_src="$ROOT/target/$target/release/${GUI_BIN_NAME}"
+  gpui_src="$ROOT/target/$target/release/${GPUI_BIN_NAME}"
 
   [[ -f "$src" ]] || { echo "error: Output binary not found at: $src" >&2; exit 1; }
   [[ -f "$gui_src" ]] || { echo "error: GUI binary not found at: $gui_src" >&2; exit 1; }
+  [[ -f "$gpui_src" ]] || { echo "error: GPUI binary not found at: $gpui_src" >&2; exit 1; }
 
   target_dist="$ROOT/dist/$target"
   mkdir -p "$target_dist"
-  cp -f "$src" "$gui_src" "$target_dist/"
+  cp -f "$src" "$gpui_src" "$gui_src" "$target_dist/"
 
   archive="$ROOT/dist/packages/${PROJECT_NAME}-${target}.tar.gz"
   # The template is explicit because BSD/macOS `mktemp` refuses to run without one.
   stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/vrtfido-package.XXXXXX")"
-  cp -f "$src" "$gui_src" "$stage_dir/"
+  cp -f "$src" "$gpui_src" "$gui_src" "$stage_dir/"
   tar -C "$stage_dir" -czf "${archive}.tmp" .
   mv -f "${archive}.tmp" "$archive"
   rm -rf "$stage_dir"

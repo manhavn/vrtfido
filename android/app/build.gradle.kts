@@ -11,9 +11,9 @@ android {
         applicationId = "com.vrtfido"
         minSdk = 28
         targetSdk = 35
-        // All VrtFido platform releases use 0.4.3. Keep the existing reboot recovery fix.
-        versionCode = 27
-        versionName = "0.4.3"
+        // All VrtFido platform releases use 0.4.4. Keep the existing reboot recovery fix.
+        versionCode = 28
+        versionName = "0.4.4"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")

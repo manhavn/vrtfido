@@ -18,6 +18,8 @@
     <string name="open_web_ui">Mở Web Dashboard (%1$s)</string>
     <string name="enable_passkey_settings">Cài đặt Passkey hệ thống Android</string>
     <string name="status_label">Trạng thái dịch vụ</string>
+    <string name="authenticator_label">Xác thực</string>
+    <string name="authenticator_toggle_failed">Không thể cập nhật trạng thái xác thực</string>
     <string name="power_switch">Bật / Tắt dịch vụ</string>
     <string name="notification_channel_name">VrtFido Background Service</string>
     <string name="notification_title_starting">VrtFido Authenticator đang khởi động</string>

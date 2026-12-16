@@ -135,6 +135,10 @@ class VrtfidoCredentialProviderService : CredentialProviderService() {
                     callback.onResult(BeginCreateCredentialResponse())
                     return@launch
                 }
+                if (VrtfidoClient.getAuthenticatorEnabled(this@VrtfidoCredentialProviderService) != true) {
+                    callback.onResult(BeginCreateCredentialResponse())
+                    return@launch
+                }
 
                 val accountName = runCatching {
                     JSONObject(request.requestJson).getJSONObject("user").optString("name")

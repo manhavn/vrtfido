@@ -171,13 +171,29 @@ pub fn save_stored_profiles(db: &Db, profiles: &[StoredAaguidProfile]) -> Result
         .map_err(|e| format!("Failed to save AAGUID profiles: {e}"))
 }
 
-pub fn load_active_profile_from_db(db: &Db) -> AaguidProfile {
+pub fn try_load_active_profile_from_db(db: &Db) -> Result<Option<AaguidProfile>, String> {
     match db.get_app_setting(SETTING_AAGUID_ACTIVE) {
-        Ok(Some(raw)) => AaguidProfile::parse(raw.trim()).unwrap_or(AaguidProfile::Vrtfido),
-        _ => AaguidProfile::Vrtfido,
+        Ok(Some(raw)) => AaguidProfile::parse(raw.trim())
+            .map(Some)
+            .ok_or_else(|| format!("Invalid saved AAGUID profile: {raw}")),
+        Ok(None) => Ok(None),
+        Err(err) => Err(format!("Cannot read saved AAGUID profile: {err}")),
     }
 }
 
+// Used by vrtfido_core (Android JNI) and integration tests; not called directly by the vrtfido binary.
+#[allow(dead_code)]
+pub fn load_active_profile_from_db(db: &Db) -> AaguidProfile {
+    try_load_active_profile_from_db(db)
+        .unwrap_or_else(|err| {
+            eprintln!("[AAGUID] {err}; preserving in-memory selection");
+            Some(active_aaguid_profile())
+        })
+        .unwrap_or(AaguidProfile::Vrtfido)
+}
+
+// Used by vrtfido_core integration tests; not called directly by the vrtfido binary.
+#[allow(dead_code)]
 pub fn apply_active_profile_from_db(db: &Db) -> AaguidProfile {
     let profile = load_active_profile_from_db(db);
     set_aaguid_profile(profile);

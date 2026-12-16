@@ -1,21 +1,27 @@
 use crate::autostart;
+use crate::db::Db;
 use ksni::menu::{CheckmarkItem, MenuItem, StandardItem};
 use ksni::{Tray, TrayMethods};
 
 pub struct VrtfidoTray {
+    pub db: Db,
     pub port: u16,
     pub autostart_enabled: bool,
+    pub authenticator_enabled: bool,
     /// `--uhid`: without the virtual device there is nothing that needs `/dev/uhid` access, so
     /// enabling autostart must not configure the udev rule.
     pub uhid_enabled: bool,
 }
 
 impl VrtfidoTray {
-    pub fn new(port: u16, uhid_enabled: bool) -> Self {
+    pub fn new(db: Db, port: u16, uhid_enabled: bool) -> Self {
         let autostart_enabled = autostart::is_autostart_enabled();
+        let authenticator_enabled = crate::web::authenticator_enabled(&db);
         Self {
+            db,
             port,
             autostart_enabled,
+            authenticator_enabled,
             uhid_enabled,
         }
     }
@@ -75,6 +81,7 @@ impl Tray for VrtfidoTray {
 
     fn menu_about_to_show(&mut self) {
         self.autostart_enabled = autostart::is_autostart_enabled();
+        self.authenticator_enabled = crate::web::authenticator_enabled(&self.db);
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -84,6 +91,28 @@ impl Tray for VrtfidoTray {
                 icon_name: "web-browser".into(),
                 activate: Box::new(|this: &mut Self| {
                     this.open_dashboard();
+                }),
+                ..Default::default()
+            }
+            .into(),
+            CheckmarkItem {
+                label: "Enable authenticator".into(),
+                checked: self.authenticator_enabled,
+                activate: Box::new(|this: &mut Self| {
+                    let next = !crate::web::authenticator_enabled(&this.db);
+                    match this.db.set_app_setting(
+                        "authenticator.enabled",
+                        if next { "true" } else { "false" },
+                    ) {
+                        Ok(()) => {
+                            this.authenticator_enabled = next;
+                            println!(
+                                "[TRAY] Authenticator {}",
+                                if next { "enabled" } else { "disabled" }
+                            );
+                        }
+                        Err(e) => eprintln!("[TRAY] Toggle failed: {e}"),
+                    }
                 }),
                 ..Default::default()
             }
@@ -154,8 +183,12 @@ fn tray_icon(size: i32, data: &'static [u8]) -> ksni::Icon {
 
 /// Spawn the system tray service in the background.
 /// Gracefully handles headless environments where D-Bus or StatusNotifierWatcher is absent.
-pub async fn spawn_tray(port: u16, uhid_enabled: bool) -> Option<ksni::Handle<VrtfidoTray>> {
-    let tray = VrtfidoTray::new(port, uhid_enabled);
+pub async fn spawn_tray(
+    db: Db,
+    port: u16,
+    uhid_enabled: bool,
+) -> Option<ksni::Handle<VrtfidoTray>> {
+    let tray = VrtfidoTray::new(db, port, uhid_enabled);
     println!("[TRAY] Initializing system tray icon (Port: {})...", port);
 
     match tray.assume_sni_available(true).spawn().await {
@@ -211,7 +244,8 @@ mod tests {
 
     #[test]
     fn test_tray_urls_and_titles() {
-        let tray = VrtfidoTray::new(10209, true);
+        let db = Db::open(":memory:").expect("in-memory db");
+        let tray = VrtfidoTray::new(db, 10209, true);
         assert_eq!(tray.dashboard_url(), "http://localhost:10209");
         assert_eq!(tray.id(), "vrtfido");
         assert_eq!(tray.title(), "VrtFido");
@@ -221,9 +255,34 @@ mod tests {
 
     #[test]
     fn test_tray_menu_structure() {
-        let tray = VrtfidoTray::new(10209, false);
+        let db = Db::open(":memory:").expect("in-memory db");
+        let tray = VrtfidoTray::new(db, 10209, false);
         let menu = tray.menu();
-        // Menu should have at least: Dashboard, Start with the system, Separator, Quit
-        assert_eq!(menu.len(), 4);
+        // Menu should have: Dashboard, Enable authenticator, Start with the system, Separator, Quit
+        assert_eq!(menu.len(), 5);
+    }
+
+    #[test]
+    fn test_tray_toggle_authenticator_updates_db_and_state() {
+        let db = Db::open(":memory:").expect("in-memory db");
+        let mut tray = VrtfidoTray::new(db.clone(), 10209, false);
+        assert!(tray.authenticator_enabled);
+        assert!(crate::web::authenticator_enabled(&db));
+
+        let activate_toggle = |tray: &mut VrtfidoTray| {
+            let mut menu = tray.menu();
+            match menu.remove(1) {
+                MenuItem::Checkmark(item) => (item.activate)(tray),
+                _ => panic!("expected CheckmarkItem at index 1"),
+            }
+        };
+
+        activate_toggle(&mut tray);
+        assert!(!tray.authenticator_enabled);
+        assert!(!crate::web::authenticator_enabled(&db));
+
+        activate_toggle(&mut tray);
+        assert!(tray.authenticator_enabled);
+        assert!(crate::web::authenticator_enabled(&db));
     }
 }

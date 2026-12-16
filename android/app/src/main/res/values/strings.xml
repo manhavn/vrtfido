@@ -18,6 +18,8 @@
     <string name="open_web_ui">Open Web Dashboard (%1$s)</string>
     <string name="enable_passkey_settings">Android passkey provider settings</string>
     <string name="status_label">Service status</string>
+    <string name="authenticator_label">Authenticator</string>
+    <string name="authenticator_toggle_failed">Could not update authenticator state</string>
     <string name="power_switch">On / off</string>
     <string name="notification_channel_name">VrtFido background service</string>
     <string name="notification_title_starting">VrtFido Authenticator is starting</string>

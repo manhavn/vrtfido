@@ -34,6 +34,7 @@ pub struct SystemStatus {
     pub unlimited_fingerprints: bool,
     pub database_backend: &'static str,
     pub aaguid: String,
+    pub authenticator_enabled: bool,
 }
 
 #[derive(Deserialize)]
@@ -148,6 +149,10 @@ pub fn create_router(state: AppState) -> Router {
         .route("/icon.svg", get(icon_svg))
         .route("/icon-192.png", get(icon_png))
         .route("/api/status", get(get_status))
+        .route(
+            "/api/authenticator",
+            get(get_authenticator).post(set_authenticator),
+        )
         // Android must probe the listener without waiting on a stalled primary database.
         .route("/api/health", get(|| async { axum::http::StatusCode::OK }))
         .route("/api/credentials", get(list_credentials))
@@ -235,6 +240,7 @@ async fn get_status(State(state): State<AppState>) -> Json<ApiResponse<SystemSta
         unlimited_fingerprints: state.unlimited_fps,
         database_backend: state.db.backend_name(),
         aaguid: crate::passkey::aaguid_string(),
+        authenticator_enabled: authenticator_enabled(&state.db),
     }))
 }
 
@@ -672,7 +678,20 @@ async fn set_autostart(
 }
 
 fn build_aaguid_profiles_response(db: &crate::db::Db) -> AaguidProfilesResponse {
-    let active = crate::passkey::active_aaguid_profile();
+    // Restore the persisted selection before rendering Status.
+    let active = match crate::passkey::try_load_active_profile_from_db(db) {
+        Ok(Some(saved)) => {
+            if saved != crate::passkey::active_aaguid_profile() {
+                crate::passkey::set_aaguid_profile(saved);
+            }
+            saved
+        }
+        Ok(None) => crate::passkey::active_aaguid_profile(),
+        Err(err) => {
+            eprintln!("[AAGUID] {err}; keeping current profile");
+            crate::passkey::active_aaguid_profile()
+        }
+    };
     let active_id = crate::passkey::aaguid_profile_id(active);
     let active_aaguid = crate::passkey::aaguid_string();
     let stored = crate::passkey::load_stored_profiles(db);
@@ -1002,10 +1021,48 @@ async fn sync_database(State(state): State<AppState>) -> Json<ApiResponse<bool>>
     }
 }
 
+pub fn authenticator_enabled(db: &Db) -> bool {
+    // Fail closed on database errors; missing setting defaults to enabled for upgrades.
+    match db.get_app_setting("authenticator.enabled") {
+        Ok(None) => true,
+        Ok(Some(v)) => v != "false",
+        Err(_) => false,
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct AuthenticatorToggle {
+    enabled: bool,
+}
+
+async fn get_authenticator(
+    State(state): State<AppState>,
+) -> Json<ApiResponse<AuthenticatorToggle>> {
+    Json(ApiResponse::ok(AuthenticatorToggle {
+        enabled: authenticator_enabled(&state.db),
+    }))
+}
+
+async fn set_authenticator(
+    State(state): State<AppState>,
+    Json(payload): Json<AuthenticatorToggle>,
+) -> Json<ApiResponse<AuthenticatorToggle>> {
+    match state.db.set_app_setting(
+        "authenticator.enabled",
+        if payload.enabled { "true" } else { "false" },
+    ) {
+        Ok(()) => Json(ApiResponse::ok(payload)),
+        Err(e) => Json(ApiResponse::err(e.to_string())),
+    }
+}
+
 async fn passkey_candidates(
     State(state): State<AppState>,
     Json(payload): Json<crate::passkey::CandidatesRequest>,
 ) -> Json<ApiResponse<Vec<crate::passkey::CandidateItem>>> {
+    if !authenticator_enabled(&state.db) {
+        return Json(ApiResponse::ok(Vec::new()));
+    }
     let items = crate::passkey::get_candidates(&state.db, &payload);
     Json(ApiResponse::ok(items))
 }
@@ -1014,6 +1071,9 @@ async fn passkey_create(
     State(state): State<AppState>,
     Json(payload): Json<crate::passkey::PasskeyCreateRequest>,
 ) -> Json<ApiResponse<crate::passkey::PasskeyCreateResponseData>> {
+    if !authenticator_enabled(&state.db) {
+        return Json(ApiResponse::err("VrtFido authenticator is disabled"));
+    }
     match crate::passkey::create_passkey(&state.db, &state.security, payload).await {
         Ok(res) => Json(ApiResponse::ok(res)),
         Err(err) => Json(ApiResponse::err(err)),
@@ -1024,6 +1084,9 @@ async fn passkey_get(
     State(state): State<AppState>,
     Json(payload): Json<crate::passkey::PasskeyGetRequest>,
 ) -> Json<ApiResponse<crate::passkey::PasskeyGetResponseData>> {
+    if !authenticator_enabled(&state.db) {
+        return Json(ApiResponse::err("VrtFido authenticator is disabled"));
+    }
     match crate::passkey::get_passkey(&state.db, &state.security, payload).await {
         Ok(res) => Json(ApiResponse::ok(res)),
         Err(err) => Json(ApiResponse::err(err)),
@@ -1075,6 +1138,18 @@ async fn index_html() -> Html<&'static str> {
         .badge-online { background: rgba(16, 185, 129, 0.15); color: var(--success); border: 1px solid rgba(16, 185, 129, 0.3); }
         .badge-offline { background: rgba(239, 68, 68, 0.15); color: var(--danger); border: 1px solid rgba(239, 68, 68, 0.3); }
         .badge-debug { background: rgba(245, 158, 11, 0.15); color: var(--warning); border: 1px solid rgba(245, 158, 11, 0.3); }
+        .auth-switch-control { display: inline-flex; align-items: center; gap: 0.55rem; padding: 0.4rem 0.75rem; min-height: 40px; border-radius: 10px; background: var(--bg-primary); border: 1px solid var(--border); color: var(--text-main); font-family: inherit; font-size: 0.82rem; font-weight: 600; cursor: pointer; white-space: nowrap; transition: border-color 0.15s, background-color 0.15s, opacity 0.15s; }
+        .auth-switch-control:hover:not(:disabled) { border-color: var(--accent); background: rgba(56, 189, 248, 0.08); }
+        .auth-switch-control:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+        .auth-switch-control:disabled { opacity: 0.6; cursor: wait; }
+        .auth-switch-track { position: relative; width: 38px; height: 22px; border-radius: 9999px; background: #475569; transition: background-color 0.2s; flex: 0 0 auto; box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.35); }
+        .auth-switch-control.is-on .auth-switch-track { background: var(--success); }
+        .auth-switch-control.is-off .auth-switch-track { background: #64748b; }
+        .auth-switch-thumb { position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: #ffffff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4); transition: transform 0.2s; }
+        .auth-switch-control.is-on .auth-switch-thumb { transform: translateX(16px); }
+        .auth-switch-state { min-width: 2.1rem; text-align: left; font-size: 0.75rem; font-weight: 700; letter-spacing: 0.04em; }
+        .auth-switch-control.is-on .auth-switch-state { color: var(--success); }
+        .auth-switch-control.is-off .auth-switch-state { color: var(--danger); }
 
         .lang-toggle { display: inline-flex; align-items: center; background: var(--bg-primary); border: 1px solid var(--border); border-radius: 9999px; padding: 2px; }
         .lang-btn { background: none; border: none; color: var(--text-muted); font-size: 0.75rem; font-weight: 700; letter-spacing: 0.05em; padding: 0.25rem 0.7rem; border-radius: 9999px; cursor: pointer; transition: background-color 0.15s, color 0.15s; min-height: 28px; }
@@ -1292,6 +1367,13 @@ async fn index_html() -> Html<&'static str> {
             <div id="debugStatus" class="badge-status badge-debug" style="display: none;" data-i18n="status.debug">
                 CLI DEBUG ACTIVE
             </div>
+            <button id="authenticatorToggleBtn" type="button" class="auth-switch-control is-on" role="switch" aria-checked="true" onclick="toggleAuthenticator()" title="Click to enable or disable the VrtFido authenticator without stopping the daemon">
+                <span class="auth-switch-label" id="authenticatorToggleLabel" data-i18n="status.authLabel">Authenticator</span>
+                <span class="auth-switch-track" aria-hidden="true">
+                    <span class="auth-switch-thumb"></span>
+                </span>
+                <span class="auth-switch-state" id="authenticatorToggleText">ON</span>
+            </button>
             <button class="btn btn-secondary" onclick="openExportModal()" data-i18n="btn.export" style="margin-right: 0.25rem;">
                 📤 Export Database
             </button>
@@ -1915,6 +1997,10 @@ async fn index_html() -> Html<&'static str> {
                 'status.usbDisconnected': 'USB 3274:8012 Disconnected',
                 'status.unlimited': '♾️ Fingerprints: Unlimited',
                 'status.debug': 'CLI DEBUG ACTIVE',
+                'status.authLabel': 'Authenticator',
+                'status.authOn': 'ON',
+                'status.authOff': 'OFF',
+                'status.authToggleTitle': 'Click to enable or disable the VrtFido authenticator without stopping the daemon',
                 'common.loading': 'Loading data...',
                 'common.delete': '🗑️ Delete',
                 'common.edit': '✏️ Edit',
@@ -2077,6 +2163,10 @@ async fn index_html() -> Html<&'static str> {
                 'status.usbDisconnected': 'USB 3274:8012 chưa kết nối',
                 'status.unlimited': '♾️ Vân tay: không giới hạn',
                 'status.debug': 'ĐANG BẬT GỠ LỖI CLI',
+                'status.authLabel': 'Xác thực',
+                'status.authOn': 'BẬT',
+                'status.authOff': 'TẮT',
+                'status.authToggleTitle': 'Bấm để bật hoặc tắt trình xác thực VrtFido mà không dừng daemon',
                 'common.loading': 'Đang tải dữ liệu...',
                 'common.delete': '🗑️ Xoá',
                 'common.edit': '✏️ Sửa',
@@ -2175,12 +2265,15 @@ async fn index_html() -> Html<&'static str> {
             return text;
         }
 
+        let authenticatorEnabledState = true;
+
         function applyLanguage(lang) {
             currentLang = I18N[lang] ? lang : 'en';
             document.documentElement.lang = currentLang;
             document.querySelectorAll('[data-i18n]').forEach(el => { el.textContent = t(el.dataset.i18n); });
             document.querySelectorAll('[data-i18n-placeholder]').forEach(el => { el.placeholder = t(el.dataset.i18nPlaceholder); });
             document.querySelectorAll('.lang-btn').forEach(b => b.classList.toggle('active', b.dataset.lang === currentLang));
+            renderAuthenticatorToggle(authenticatorEnabledState);
             refreshTableLayout(document, true);
         }
 
@@ -2236,12 +2329,49 @@ async fn index_html() -> Html<&'static str> {
             if (tabId === 'tab-profiles') loadAaguidProfiles();
         }
 
+        function renderAuthenticatorToggle(enabled) {
+            authenticatorEnabledState = !!enabled;
+            const btn = document.getElementById('authenticatorToggleBtn');
+            const txt = document.getElementById('authenticatorToggleText');
+            if (!btn || !txt) return;
+            btn.classList.toggle('is-on', authenticatorEnabledState);
+            btn.classList.toggle('is-off', !authenticatorEnabledState);
+            btn.setAttribute('aria-checked', authenticatorEnabledState ? 'true' : 'false');
+            btn.title = t('status.authToggleTitle');
+            txt.innerText = t(authenticatorEnabledState ? 'status.authOn' : 'status.authOff');
+        }
+
+        async function toggleAuthenticator() {
+            const btn = document.getElementById('authenticatorToggleBtn');
+            if (btn) btn.disabled = true;
+            try {
+                const next = !authenticatorEnabledState;
+                const res = await fetch('/api/authenticator', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ enabled: next })
+                });
+                const json = await res.json();
+                if (json.success && json.data) {
+                    renderAuthenticatorToggle(!!json.data.enabled);
+                } else {
+                    alert(t('common.error') + ': ' + (json.error || 'Toggle failed'));
+                }
+            } catch (e) {
+                alert(t('common.error') + ': ' + e);
+            } finally {
+                if (btn) btn.disabled = false;
+                fetchStatus();
+            }
+        }
+
         async function fetchStatus() {
             try {
                 const res = await fetch('/api/status');
                 const json = await res.json();
                 if (json.success) {
                     const s = json.data;
+                    renderAuthenticatorToggle(s.authenticator_enabled !== false);
                     // Toggle state classes instead of replacing className, so layout classes
                     // such as desktop-only survive the status refresh.
                     const uhidEl = document.getElementById('uhidStatus');
@@ -4082,5 +4212,53 @@ mod tests {
     async fn test_autostart_api_endpoints() {
         let initial = get_autostart().await.0;
         assert!(initial.success);
+    }
+
+    #[tokio::test]
+    async fn test_web_authenticator_toggle_ui_and_api() {
+        let state = create_test_state();
+        let html = index_html().await.0;
+        assert!(html.contains("id=\"authenticatorToggleBtn\""));
+        assert!(html.contains("role=\"switch\""));
+        assert!(html.contains("auth-switch-track"));
+        assert!(html.contains("toggleAuthenticator()"));
+
+        let initial = get_authenticator(State(state.clone())).await.0;
+        assert!(initial.success);
+        assert!(initial.data.unwrap().enabled);
+
+        let disabled = set_authenticator(
+            State(state.clone()),
+            Json(AuthenticatorToggle { enabled: false }),
+        )
+        .await
+        .0;
+        assert!(disabled.success);
+        assert!(!disabled.data.unwrap().enabled);
+        assert!(
+            !get_status(State(state.clone()))
+                .await
+                .0
+                .data
+                .unwrap()
+                .authenticator_enabled
+        );
+
+        let reenabled = set_authenticator(
+            State(state.clone()),
+            Json(AuthenticatorToggle { enabled: true }),
+        )
+        .await
+        .0;
+        assert!(reenabled.success);
+        assert!(reenabled.data.unwrap().enabled);
+        assert!(
+            get_status(State(state))
+                .await
+                .0
+                .data
+                .unwrap()
+                .authenticator_enabled
+        );
     }
 }
