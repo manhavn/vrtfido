@@ -4,12 +4,14 @@ mod platform;
 mod retention;
 mod security;
 mod sensor;
-// The kernel virtual device and its StatusNotifier tray item are Linux/Android features: a
-// desktop tray on macOS and Windows belongs to the prompt window, which owns the menu-bar /
-// notification-area APIs together with its event loop (see `src/gui.rs`).
+// The kernel virtual device and its StatusNotifier tray item are Linux/Android features;
+// macOS and Windows run a lightweight daemon-side tray in `tray_desktop.rs` and spawn the prompt
+// window (`vrtfido-gui-gpui` / `vrtfido-gui`) strictly on demand when a verification arrives.
 mod passkey;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod tray;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod tray_desktop;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod uhid;
 mod web;
@@ -130,15 +132,14 @@ fn gui_client_candidates(
     candidates
 }
 
-/// Starts the prompt window from the sibling `vrtfido-gui-gpui` binary, falling back to
-/// `vrtfido-gui` (`eframe`) if the GPUI binary is missing or cannot initialize a GPU surface.
+/// Starts the prompt window on demand (`--no-tray --once`) from the sibling `vrtfido-gui-gpui`
+/// binary, falling back to `vrtfido-gui` (`eframe`) if the GPUI binary is missing or exits
+/// non-zero (e.g. cannot initialize a GPU surface).
 ///
-/// The window is a separate process so the daemon links no windowing stack: a host without a
-/// display or GPU driver cannot run the client, which is what lets one package serve both a
-/// desktop and a headless server. `tray` travels to the client because on macOS and Windows the
-/// tray icon lives in that process - it owns the menu-bar / notification-area APIs together with
-/// the event loop they need. Returns the running child, `None` when it cannot run.
-fn spawn_gui_client(host: &str, port: u16, tray: bool) -> Option<std::process::Child> {
+/// The window is a separate process so the daemon links no windowing stack and incurs zero GPU/GUI
+/// overhead while idle. If the prompt already settled before the client finished probing (exit
+/// status 0), returns `None` without trying the fallback.
+fn spawn_gui_client_on_demand(host: &str, port: u16) -> Option<std::process::Child> {
     let env_override = std::env::var("VRTFIDO_GUI_BIN")
         .ok()
         .map(std::path::PathBuf::from);
@@ -152,12 +153,26 @@ fn spawn_gui_client(host: &str, port: u16, tray: bool) -> Option<std::process::C
             .arg("--host")
             .arg(host)
             .arg("--port")
-            .arg(port.to_string());
-        if !tray {
-            command.arg("--no-tray");
+            .arg(port.to_string())
+            .arg("--no-tray")
+            .arg("--once")
+            .stdin(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
         }
         let mut child = match command.spawn() {
-            Ok(child) => child,
+            Ok(child) => {
+                #[cfg(windows)]
+                unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                        child.id(),
+                    );
+                }
+                child
+            }
             Err(e) => {
                 if e.kind() != std::io::ErrorKind::NotFound {
                     eprintln!("[GUI] Could not start {}: {}", candidate.display(), e);
@@ -166,10 +181,14 @@ fn spawn_gui_client(host: &str, port: u16, tray: bool) -> Option<std::process::C
             }
         };
 
-        // A client that finds no display (or no usable GPU/GL surface) exits immediately: log and
-        // try the next candidate (e.g. eframe fallback) before declaring the host headless.
+        // A client that finds no display (or no usable GPU/GL surface) exits non-zero immediately:
+        // log and try the next candidate (e.g. eframe fallback). An exit status of 0 means the
+        // pending prompt was already settled before the window opened, so no fallback is needed.
         std::thread::sleep(std::time::Duration::from_millis(500));
         match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                return None;
+            }
             Ok(Some(status)) => {
                 println!(
                     "[GUI] Prompt window candidate {} exited early ({}); trying fallback.",
@@ -193,6 +212,78 @@ fn spawn_gui_client(host: &str, port: u16, tray: bool) -> Option<std::process::C
         port
     );
     None
+}
+
+/// Watches `SecurityEngine` prompt notifications and spawns the GUI prompt window only while a
+/// verification request is pending, reaping the child as soon as it closes.
+fn spawn_prompt_gui_watcher(
+    security: SecurityEngine,
+    gui_host: String,
+    port: u16,
+    active_gui: Arc<parking_lot::Mutex<Option<std::process::Child>>>,
+) {
+    tokio::spawn(async move {
+        let mut prompt_rx = security.subscribe_prompts();
+        let mut handled_headless_req: Option<u64> = None;
+
+        loop {
+            let has_active = {
+                let mut guard = active_gui.lock();
+                if let Some(child) = guard.as_mut() {
+                    match child.try_wait() {
+                        Ok(Some(_)) | Err(_) => {
+                            *guard = None;
+                            false
+                        }
+                        Ok(None) => true,
+                    }
+                } else {
+                    false
+                }
+            };
+
+            if !has_active {
+                if let Some(pending) = security.get_pending_prompt() {
+                    if handled_headless_req != Some(pending.request_id) {
+                        let host_clone = gui_host.clone();
+                        let spawned = tokio::task::spawn_blocking(move || {
+                            spawn_gui_client_on_demand(&host_clone, port)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+
+                        if let Some(child) = spawned {
+                            *active_gui.lock() = Some(child);
+                            handled_headless_req = None;
+                            continue;
+                        } else if security
+                            .get_pending_prompt()
+                            .is_some_and(|p| p.request_id == pending.request_id)
+                        {
+                            // Do not tight-loop respawning on a headless host for the same prompt.
+                            handled_headless_req = Some(pending.request_id);
+                        }
+                    }
+                } else {
+                    handled_headless_req = None;
+                }
+            }
+
+            if has_active {
+                tokio::select! {
+                    res = prompt_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+                }
+            } else if prompt_rx.changed().await.is_err() {
+                break;
+            }
+        }
+    });
 }
 
 /// Bring an enabled startup entry in step with the binary that is running now.
@@ -276,8 +367,7 @@ fn authenticator_cli_http(port: u16, enabled: Option<bool>) -> Result<bool, Stri
         .ok_or_else(|| format!("Daemon error: {payload}"))
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1. Parse CLI arguments & environment variables
     let args: Vec<String> = std::env::args().collect();
     if let Some(command) = args
@@ -588,7 +678,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             println!("      --uhid                    Unsupported on {}: the virtual FIDO2 device needs the Linux /dev/uhid interface", std::env::consts::OS);
         }
-        println!("      --no-tray                 Disable the tray icon (on macOS/Windows it is shown by the prompt window)");
+        println!("      --no-tray                 Disable the system tray / menu-bar icon");
         println!("      --autostart               Enable start with system (runs daemon at login with current configuration)");
         println!("      --no-autostart            Disable start with system");
         println!("  -H, --host <HOST>             Bind address for the Web CMS and API (default: 0.0.0.0, every interface)");
@@ -995,12 +1085,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         uhid::ensure_uhid_permission();
     }
-    // 4. Initialize SecurityEngine & AppState
-    let sensor = sensor::UsbSensor::new();
-    let security = SecurityEngine::new(db.clone(), sensor.clone(), unlimited_fps);
-    let debug_mode_arc = Arc::new(AtomicBool::new(debug_mode));
-    let uhid_connected = Arc::new(AtomicBool::new(false));
-
+    // 4. Resolve network binding and hand off to the async daemon runtime.
     // The bind address is the operator's choice: the default exposes the CMS on every
     // interface, `--host 127.0.0.1` keeps it on loopback. No authentication is imposed
     // either way, so publishing the service stays a deliberate deployment decision.
@@ -1013,6 +1098,105 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "0.0.0.0".to_string());
+
+    let cfg = DaemonConfig {
+        db: db.clone(),
+        pid_file,
+        host,
+        port,
+        no_tray,
+        uhid_enabled,
+        debug_mode,
+        unlimited_fps,
+    };
+    let shutdown = Arc::new(tokio::sync::Notify::new());
+
+    #[cfg(target_os = "macos")]
+    if !no_tray {
+        struct SetTrueOnDrop(Arc<AtomicBool>);
+        impl Drop for SetTrueOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+
+        let tray_stop = Arc::new(AtomicBool::new(false));
+        let daemon_stop = tray_stop.clone();
+        let daemon_shutdown = shutdown.clone();
+        let (startup_tx, startup_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+
+        let daemon_thread = std::thread::Builder::new()
+            .name("vrtfido-daemon".into())
+            .spawn(move || -> Result<(), String> {
+                let _stop_guard = SetTrueOnDrop(daemon_stop);
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| {
+                        let msg = format!("Failed to start Tokio runtime: {e}");
+                        let _ = startup_tx.send(Err(msg.clone()));
+                        msg
+                    })?;
+                rt.block_on(run_daemon_async(cfg, Some(startup_tx), daemon_shutdown))
+                    .map_err(|e| e.to_string())
+            })?;
+
+        match startup_rx.recv() {
+            Ok(Ok(())) => {
+                tray_desktop::run_macos_tray(db, port, tray_stop, shutdown);
+            }
+            Ok(Err(err)) => {
+                let _ = daemon_thread.join();
+                return Err(err.into());
+            }
+            Err(_) => {}
+        }
+
+        match daemon_thread.join() {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(err)) => return Err(err.into()),
+            Err(_) => return Err("Daemon thread panicked".into()),
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(run_daemon_async(cfg, None, shutdown))
+        .map_err(|e| e as Box<dyn std::error::Error>)
+}
+
+struct DaemonConfig {
+    db: Db,
+    pid_file: std::path::PathBuf,
+    host: String,
+    port: u16,
+    no_tray: bool,
+    uhid_enabled: bool,
+    debug_mode: bool,
+    unlimited_fps: bool,
+}
+
+async fn run_daemon_async(
+    cfg: DaemonConfig,
+    startup_tx: Option<std::sync::mpsc::SyncSender<Result<(), String>>>,
+    shutdown: Arc<tokio::sync::Notify>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let DaemonConfig {
+        db,
+        pid_file,
+        host,
+        port,
+        no_tray,
+        uhid_enabled,
+        debug_mode,
+        unlimited_fps,
+    } = cfg;
+
+    let sensor = sensor::UsbSensor::new();
+    let security = SecurityEngine::new(db.clone(), sensor.clone(), unlimited_fps);
+    let debug_mode_arc = Arc::new(AtomicBool::new(debug_mode));
+    let uhid_connected = Arc::new(AtomicBool::new(false));
     let app_state = AppState {
         db: db.clone(),
         security: security.clone(),
@@ -1030,7 +1214,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 5. Start Web CMS Server on the configured address
     let app = web::create_router(app_state);
     let addr = format!("{}:{}", bind_host(&host), port);
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    let listener = match tokio::net::TcpListener::bind(&addr).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            if let Some(tx) = startup_tx {
+                let _ = tx.send(Err(e.to_string()));
+            }
+            return Err(e.into());
+        }
+    };
     println!(
         "[CMS] Web Management CMS is running at: http://{}:{}",
         display_host(&host),
@@ -1060,13 +1252,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         uhid_connected.clone(),
     );
 
-    // 7. Start the prompt window: a sibling process that talks to this daemon over the local
-    // API. It is started unconditionally, because a host that cannot run it (no display, no
-    // OpenGL) simply gets the headless daemon instead of a failed startup. On macOS and
-    // Windows the client also owns the tray icon, so --no-tray travels with it.
-    let mut gui_client = spawn_gui_client(gui_client_host(&host), port, !no_tray);
+    // 7. Watch for verification prompts and launch the native prompt window strictly on demand.
+    let active_gui = Arc::new(parking_lot::Mutex::new(None));
+    spawn_prompt_gui_watcher(
+        security.clone(),
+        gui_client_host(&host).to_string(),
+        port,
+        active_gui.clone(),
+    );
 
-    // 8. Start the StatusNotifier tray item on Linux, where it needs no window at all.
+    // 8. Start the daemon-side system tray (StatusNotifier on Linux, lightweight Win32 thread on
+    // Windows; macOS runs its tray on the OS main thread outside this Tokio task).
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let _tray_handle = if !no_tray {
         tray::spawn_tray(db.clone(), port, uhid_enabled).await
@@ -1075,11 +1271,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
+    #[cfg(target_os = "windows")]
+    let _tray_handle = if !no_tray {
+        tray_desktop::spawn_windows_tray(db.clone(), port, shutdown.clone())
+    } else {
+        println!("[TRAY] System tray disabled (--no-tray)");
+        None
+    };
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = uhid_enabled;
+
+    #[cfg(target_os = "macos")]
+    if no_tray {
+        println!("[TRAY] System tray disabled (--no-tray)");
+    }
+
+    #[cfg(target_os = "windows")]
+    platform::spawn_shutdown_event_listener(shutdown.clone());
+
     // Write PID file for --quit command
     let _ = std::fs::write(&pid_file, std::process::id().to_string());
-    wait_for_stop_signal().await?;
+    if let Some(tx) = startup_tx {
+        let _ = tx.send(Ok(()));
+    }
+    wait_for_stop_signal(shutdown).await?;
 
-    if let Some(mut child) = gui_client.take() {
+    let mut running_gui = active_gui.lock().take();
+    if let Some(mut child) = running_gui.take() {
         stop_gui_client(&mut child);
     }
 
@@ -1089,13 +1308,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         handle.shutdown().await;
     }
 
+    #[cfg(target_os = "windows")]
+    if let Some(handle) = _tray_handle {
+        println!("[TRAY] Shutting down system tray service...");
+        handle.shutdown();
+    }
+
     let _ = std::fs::remove_file(&pid_file);
     Ok(())
 }
 
-/// Blocks until the operator stops the daemon: Ctrl+C everywhere, plus SIGTERM on Unix,
-/// which is what `--quit` and the tray's Quit item send.
-async fn wait_for_stop_signal() -> Result<(), Box<dyn std::error::Error>> {
+/// Blocks until the operator stops the daemon: Ctrl+C everywhere, SIGTERM on Unix, or the tray's
+/// Quit menu item.
+async fn wait_for_stop_signal(
+    shutdown: Arc<tokio::sync::Notify>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     #[cfg(unix)]
     {
         let mut sigterm =
@@ -1107,12 +1334,17 @@ async fn wait_for_stop_signal() -> Result<(), Box<dyn std::error::Error>> {
             _ = sigterm.recv() => {
                 println!("\n[!] Received stop signal (SIGTERM). Shutting down...");
             }
+            _ = shutdown.notified() => {}
         }
     }
     #[cfg(not(unix))]
     {
-        tokio::signal::ctrl_c().await?;
-        println!("\n[!] Received stop signal (Ctrl+C). Shutting down...");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                println!("\n[!] Received stop signal (Ctrl+C). Shutting down...");
+            }
+            _ = shutdown.notified() => {}
+        }
     }
     Ok(())
 }

@@ -9,7 +9,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
 
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("Usage: vrtfido-gui [--host <HOST>] [--port <PORT>] [--no-tray]");
+        println!("Usage: vrtfido-gui [--host <HOST>] [--port <PORT>] [--no-tray] [--once]");
         println!();
         println!("Renders the VrtFido verification window and drives it through the daemon's");
         println!("local API (default 127.0.0.1:10209). The daemon starts this client itself,");
@@ -17,6 +17,8 @@ fn main() {
         println!();
         println!("  --no-tray   Do not add the menu-bar / notification-area icon (macOS and");
         println!("              Windows; the daemon passes this on when it runs with --no-tray).");
+        println!("  --once      Show the currently pending verification prompt and exit as");
+        println!("              soon as it settles (used when spawned on demand by the daemon).");
         return;
     }
 
@@ -27,8 +29,9 @@ fn main() {
     // The daemon owns the system tray on Linux, so the flag only reaches this process on the
     // platforms whose tray icon lives in the window (see `src/gui.rs`).
     let tray = !args.iter().any(|a| a == "--no-tray");
+    let once = args.iter().any(|a| a == "--once");
 
-    std::process::exit(vrtfido_core::gui::run(&host, port, tray));
+    std::process::exit(vrtfido_core::gui::run(&host, port, tray, once));
 }
 
 fn value_of(args: &[String], flag: &str) -> Option<String> {

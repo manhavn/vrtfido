@@ -84,10 +84,13 @@ pub struct SecurityEngine {
     fp_listener_paused: Arc<AtomicBool>,
     /// One manual scan per request: a double click must not start a second scan on the same chip.
     fp_manual_active: Arc<AtomicBool>,
+    /// Notifies on-demand GUI watchers whenever a new pending verification prompt is created.
+    prompt_tx: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
 impl SecurityEngine {
     pub fn new(db: Db, sensor: UsbSensor, unlimited_fps: bool) -> Self {
+        let (prompt_tx, _) = tokio::sync::watch::channel(0u64);
         Self {
             db,
             sensor,
@@ -98,11 +101,17 @@ impl SecurityEngine {
             session_verified: Arc::new(AtomicBool::new(false)),
             fp_listener_paused: Arc::new(AtomicBool::new(false)),
             fp_manual_active: Arc::new(AtomicBool::new(false)),
+            prompt_tx: Arc::new(prompt_tx),
         }
     }
 
     pub fn sensor(&self) -> &UsbSensor {
         &self.sensor
+    }
+
+    /// Subscribes to prompt-creation notifications carrying the newly created `request_id`.
+    pub fn subscribe_prompts(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.prompt_tx.subscribe()
     }
 
     /// Live state of the modal checkbox. Kept on the server so the USB sensor's background listener
@@ -451,6 +460,7 @@ impl SecurityEngine {
                 responder: Some(tx),
             });
         }
+        let _ = self.prompt_tx.send(req_id);
 
         println!(
             "\n[SECURITY] >>> NEW VERIFICATION REQUEST (Request #{} - RP: '{}', Operation: '{}') <<<",
@@ -970,5 +980,30 @@ mod prompt_tests {
 
         let res = handle.await.unwrap();
         assert!(res.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_subscribe_prompts_notifies_on_request() {
+        let security = setup_test_engine();
+        let mut rx = security.subscribe_prompts();
+        assert_eq!(*rx.borrow(), 0);
+
+        let sec_clone = security.clone();
+        let handle = tokio::spawn(async move {
+            sec_clone
+                .request_user_verification("example.org", "MakeCredential", "bob")
+                .await
+        });
+
+        rx.changed().await.expect("prompt notification");
+        let notified_id = *rx.borrow();
+        let pending = security.get_pending_prompt().expect("pending prompt");
+        assert_eq!(notified_id, pending.request_id);
+        assert!(notified_id >= 1);
+
+        security
+            .reject_pending(notified_id, "test cleanup")
+            .expect("reject_pending");
+        let _ = handle.await.unwrap();
     }
 }

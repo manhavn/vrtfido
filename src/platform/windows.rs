@@ -1,10 +1,11 @@
 use std::path::PathBuf;
-use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, STILL_ACTIVE};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Threading::{
-    GetExitCodeProcess, OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateEventW, GetExitCodeProcess, OpenEventW, OpenProcess, SetEvent, TerminateProcess,
+    WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_TERMINATE,
 };
 
@@ -49,9 +50,50 @@ pub fn process_alive(pid: u32) -> bool {
     }
 }
 
-/// A directed, catchable stop signal does not exist on Windows, so the graceful and the
-/// forced path both terminate the process; see the module note in `platform/mod.rs`.
+fn shutdown_event_name(pid: u32) -> Vec<u16> {
+    format!("Local\\VrtFidoShutdown-{pid}\0")
+        .encode_utf16()
+        .collect()
+}
+
+/// Registers a per-PID Win32 manual-reset event so `vrtfido --quit` can ask the daemon to shut
+/// down gracefully (removing the notification-area tray icon cleanly before exiting).
+#[allow(dead_code)]
+pub fn spawn_shutdown_event_listener(shutdown: std::sync::Arc<tokio::sync::Notify>) {
+    let name = shutdown_event_name(std::process::id());
+    let handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
+    if handle.is_null() {
+        return;
+    }
+    let handle_raw = handle as usize;
+    let _ = std::thread::Builder::new()
+        .name("vrtfido-shutdown-event".into())
+        .spawn(move || {
+            let handle = handle_raw as HANDLE;
+            unsafe {
+                WaitForSingleObject(handle, INFINITE);
+                CloseHandle(handle);
+            }
+            shutdown.notify_waiters();
+        });
+}
+
+/// Signals the daemon's named shutdown event for a clean exit; falls back to `hard_terminate` if
+/// no event exists (e.g. an older daemon or non-daemon process).
 pub fn terminate(pid: u32) {
+    let name = shutdown_event_name(pid);
+    let handle = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr()) };
+    if !handle.is_null() {
+        unsafe {
+            SetEvent(handle);
+            CloseHandle(handle);
+        }
+        return;
+    }
+    hard_terminate(pid);
+}
+
+pub fn hard_terminate(pid: u32) {
     unsafe {
         let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
         if handle.is_null() {
@@ -60,10 +102,6 @@ pub fn terminate(pid: u32) {
         TerminateProcess(handle, 1);
         CloseHandle(handle);
     }
-}
-
-pub fn hard_terminate(pid: u32) {
-    terminate(pid);
 }
 
 /// Process-table walk used by `--quit` when the pid file is missing or stale, the Windows

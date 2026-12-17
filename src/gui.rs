@@ -342,6 +342,8 @@ struct PromptApp {
     /// The close request that follows is then ours and must not be answered with `CancelClose`,
     /// which is what the window manager's "X" gets.
     closing: bool,
+    /// This window closes itself once the active prompt settles (Linux ephemeral or `--once`).
+    close_on_hide: bool,
     /// The last visibility this window asked for, to send the command only on a change.
     window_shown: bool,
     /// Hide commands still owed to the window manager after a transition to hidden.
@@ -359,12 +361,13 @@ struct PromptApp {
     tray: Option<TrayState>,
 }
 
-/// Runs the prompt window until the daemon disappears or the user quits it.
+/// Runs the prompt window until the daemon disappears, the user quits it, or (when `once` is
+/// true) the active verification prompt settles.
 ///
 /// Returns the exit status of this process. A non-zero status is the "no prompt window on this
 /// host" signal `main.rs` reacts to: it either comes from the startup probe (no daemon API), from
 /// the display pre-flight, or from eframe (no usable OpenGL surface).
-pub fn run(host: &str, port: u16, tray: bool) -> i32 {
+pub fn run(host: &str, port: u16, tray: bool, once: bool) -> i32 {
     let api = PromptApi::new(host, port);
 
     // Fail fast: the daemon waits 500 ms for this process to die before it calls itself headless,
@@ -378,17 +381,57 @@ pub fn run(host: &str, port: u16, tray: bool) -> i32 {
         return 1;
     }
 
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    if !has_display() {
+        eprintln!(
+            "[GUI] No display found (neither WAYLAND_DISPLAY nor DISPLAY is set); continuing without a window."
+        );
+        return 1;
+    }
+
+    if once {
+        let prompt = match api.pending() {
+            Ok(Some(prompt)) => prompt,
+            Ok(None) => return 0,
+            Err(reason) => {
+                eprintln!("[GUI] Cannot reach the VrtFido daemon API: {}", reason);
+                return 1;
+            }
+        };
+        println!(
+            "[GUI] Verification request #{}: opening the prompt window.",
+            prompt.request_id
+        );
+        let api_for_app = api.clone();
+        return match eframe::run_native(
+            "VrtFido",
+            native_options(),
+            Box::new(move |cc| {
+                Ok(Box::new(PromptApp::new(
+                    cc,
+                    api_for_app,
+                    false,
+                    Some(prompt),
+                    true,
+                )))
+            }),
+        ) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("[GUI] Could not open the prompt window: {}", e);
+                eprintln!(
+                    "[GUI] A display and an OpenGL 3.3 / GLES 3.0 driver are required; the daemon and its Web CMS keep working without them."
+                );
+                1
+            }
+        };
+    }
+
     // Linux keeps no window while nothing is pending, so a host whose window could never open is
     // detected here, in the same breath as the API probe `main.rs` already waits for.
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = tray; // the tray icon lives in the daemon on these platforms
-        if !has_display() {
-            eprintln!(
-                "[GUI] No display found (neither WAYLAND_DISPLAY nor DISPLAY is set); continuing without a window."
-            );
-            return 1;
-        }
         return run_ephemeral(&api);
     }
 
@@ -398,7 +441,7 @@ pub fn run(host: &str, port: u16, tray: bool) -> i32 {
         return match eframe::run_native(
             "VrtFido",
             native_options(),
-            Box::new(move |cc| Ok(Box::new(PromptApp::new(cc, api_for_app, tray, None)))),
+            Box::new(move |cc| Ok(Box::new(PromptApp::new(cc, api_for_app, tray, None, false)))),
         ) {
             Ok(()) => 0,
             Err(e) => {
@@ -516,6 +559,7 @@ fn run_ephemeral(api: &PromptApi) -> i32 {
                     api_for_app,
                     false,
                     Some(prompt),
+                    true,
                 )))
             }),
         ) {
@@ -567,6 +611,7 @@ impl PromptApp {
         api: PromptApi,
         tray: bool,
         initial: Option<PendingPrompt>,
+        close_on_hide: bool,
     ) -> Self {
         apply_theme(&cc.egui_ctx);
         // `logic()` polls for the next request, so at least one pass has to run while the window
@@ -621,6 +666,7 @@ impl PromptApp {
             unreachable_polls: 0,
             quit: false,
             closing: false,
+            close_on_hide,
             // Nothing is on screen yet, and eframe shows every window after its first painted
             // frame: on macOS and Windows the first pass takes it off screen again (see
             // `sync_window`). On Linux the request this window was opened for is on the card.
@@ -1008,10 +1054,9 @@ impl PromptApp {
         if self.hidden_assertions > 0 {
             self.hidden_assertions -= 1;
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-            // Wayland ignores that command, so the card leaves the screen by ceasing to exist
-            // here: `closing` marks the close as ours, which `logic()` needs to let it through.
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            {
+            // Wayland ignores `Visible(false)`, and `--once` mode exits when settled: close the
+            // viewport (`closing` marks the close as ours, which `logic()` lets through).
+            if self.close_on_hide {
                 self.closing = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
@@ -1028,11 +1073,19 @@ impl PromptApp {
         };
     }
 
-    /// Rejects the request on screen (when there is one) and hides the window.
+    /// Rejects the request on screen (when there is one) and hides or closes the window.
     fn dismiss(&mut self, reason: &'static str) {
         if let Some(prompt) = &self.prompt {
             let request_id = prompt.request_id;
-            self.spawn(move |api| WorkerResult::Rejected(api.reject_pending(request_id, reason)));
+            if self.close_on_hide {
+                if let Err(e) = self.api.reject_pending(request_id, reason) {
+                    eprintln!("[GUI] Reject request refused: {}", e);
+                }
+            } else {
+                self.spawn(move |api| {
+                    WorkerResult::Rejected(api.reject_pending(request_id, reason))
+                });
+            }
         }
         self.hide();
     }

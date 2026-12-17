@@ -66,8 +66,9 @@ impl AssetSource for VrtFidoAssets {
     }
 }
 
-/// Runs the GPUI prompt client until the daemon disappears or the user quits via the tray.
-pub fn run(host: &str, port: u16, tray: bool) -> i32 {
+/// Runs the GPUI prompt client until the daemon disappears, the user quits via the tray,
+/// or (when `once` is true) the active verification prompt settles.
+pub fn run(host: &str, port: u16, tray: bool, once: bool) -> i32 {
     let api = PromptApi::new(host, port);
 
     if let Err(reason) = api.probe() {
@@ -90,181 +91,207 @@ pub fn run(host: &str, port: u16, tray: bool) -> i32 {
         }
     }
 
-    // On Linux the daemon owns the `ksni` tray, so wait over plain HTTP until a prompt arrives
-    // before spinning up the GPU stack. On macOS/Windows with tray enabled, start the event loop
-    // immediately so the tray icon stays responsive while idle.
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let first_prompt = match wait_for_prompt(&api) {
-        Some(prompt) => Some(prompt),
-        None => return 0,
-    };
-
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    let first_prompt = if tray {
-        None
+    let effective_tray = tray && !once;
+
+    // In on-demand (`--once`) mode, verify there is actually a prompt pending right now before
+    // spinning up the GPU stack; if it already settled, exit 0 cleanly.
+    let first_prompt = if once {
+        match api.pending() {
+            Ok(Some(prompt)) => Some(prompt),
+            Ok(None) => return 0,
+            Err(reason) => {
+                eprintln!("[GUI] Cannot reach the VrtFido daemon API: {}", reason);
+                return 1;
+            }
+        }
     } else {
+        // On Linux the daemon owns the `ksni` tray, so wait over plain HTTP until a prompt arrives
+        // before spinning up the GPU stack. On macOS/Windows with tray enabled, start the event
+        // loop immediately so the tray icon stays responsive while idle.
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         match wait_for_prompt(&api) {
             Some(prompt) => Some(prompt),
             None => return 0,
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if effective_tray {
+            None
+        } else {
+            match wait_for_prompt(&api) {
+                Some(prompt) => Some(prompt),
+                None => return 0,
+            }
         }
     };
 
     let initial_prompt = Rc::new(RefCell::new(first_prompt));
     let api_for_app = api.clone();
 
-    gpui_kit::application()
+    #[allow(unused_mut)]
+    let mut app = gpui_kit::application()
         .with_quit_mode(QuitMode::Explicit)
-        .with_assets(VrtFidoAssets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            let first = initial_prompt.borrow_mut().take();
+        .with_assets(VrtFidoAssets);
+    // Keep the prompt client out of the macOS Dock and Cmd+Tab switcher.
+    #[cfg(target_os = "macos")]
+    {
+        app = app.with_windowing(gpui_kit::WindowingRequest::Headless);
+    }
 
+    app.run(move |cx| {
+        gpui_kit::init(cx);
+        let first = initial_prompt.borrow_mut().take();
+
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let tray_state = if effective_tray {
+            TrayState::build(&api_for_app)
+        } else {
+            None
+        };
+
+        let state = Rc::new(RefCell::new(CoordinatorState {
+            active: None,
+            unreachable_polls: 0,
+            theme_mode: Rc::new(RefCell::new(load_saved_theme_mode())),
+            once,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
-            let tray_state = if tray {
-                TrayState::build(&api_for_app)
+            tray: tray_state,
+        }));
+
+        if let Some(prompt) = first {
+            open_prompt_window(&api_for_app, prompt, &state, cx);
+        }
+
+        let api_poll = api_for_app.clone();
+        let state_poll = state.clone();
+        cx.spawn(async move |cx| loop {
+            let (has_window, enroll_active) = {
+                let st = state_poll.borrow();
+                let has_win = st.active.is_some();
+                let enrolling = st
+                    .active
+                    .as_ref()
+                    .and_then(|a| {
+                        let _ = a;
+                        Some(false)
+                    })
+                    .unwrap_or(false);
+                (has_win, enrolling)
+            };
+            let _ = enroll_active;
+            let interval = if has_window { POLL_TICK } else { IDLE_POLL };
+            cx.background_executor().timer(interval).await;
+
+            let api_req = api_poll.clone();
+            let (pending_res, enroll_res) = cx
+                .background_executor()
+                .spawn(async move {
+                    let pending = api_req.pending();
+                    (pending, None::<Result<EnrollProgress, String>>)
+                })
+                .await;
+            let _ = enroll_res;
+
+            let poll_enroll_now = cx.update(|cx| {
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                if let Some(tray_item) = state_poll.borrow_mut().tray.as_mut() {
+                    tray_item.drain_menu();
+                }
+
+                if let Some(active) = state_poll.borrow().active.as_ref() {
+                    active.view.read(cx).should_poll_enrollment()
+                } else {
+                    false
+                }
+            });
+
+            let enroll_status = if poll_enroll_now {
+                let api_e = api_poll.clone();
+                Some(
+                    cx.background_executor()
+                        .spawn(async move { api_e.enrollment_status() })
+                        .await,
+                )
             } else {
                 None
             };
 
-            let state = Rc::new(RefCell::new(CoordinatorState {
-                active: None,
-                unreachable_polls: 0,
-                theme_mode: Rc::new(RefCell::new(load_saved_theme_mode())),
-                #[cfg(any(target_os = "macos", target_os = "windows"))]
-                tray: tray_state,
-            }));
-
-            if let Some(prompt) = first {
-                open_prompt_window(&api_for_app, prompt, &state, cx);
-            }
-
-            let api_poll = api_for_app.clone();
-            let state_poll = state.clone();
-            cx.spawn(async move |cx| loop {
-                let (has_window, enroll_active) = {
-                    let st = state_poll.borrow();
-                    let has_win = st.active.is_some();
-                    let enrolling = st
-                        .active
-                        .as_ref()
-                        .and_then(|a| {
-                            let _ = a;
-                            Some(false)
-                        })
-                        .unwrap_or(false);
-                    (has_win, enrolling)
-                };
-                let _ = enroll_active;
-                let interval = if has_window { POLL_TICK } else { IDLE_POLL };
-                cx.background_executor().timer(interval).await;
-
-                let api_req = api_poll.clone();
-                let (pending_res, enroll_res) = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let pending = api_req.pending();
-                        (pending, None::<Result<EnrollProgress, String>>)
-                    })
-                    .await;
-                let _ = enroll_res;
-
-                let poll_enroll_now = cx.update(|cx| {
-                    #[cfg(any(target_os = "macos", target_os = "windows"))]
-                    if let Some(tray_item) = state_poll.borrow_mut().tray.as_mut() {
-                        tray_item.drain_menu();
-                    }
-
+            let stop = cx.update(|cx| {
+                if let Some(status_res) = enroll_status {
                     if let Some(active) = state_poll.borrow().active.as_ref() {
-                        active.view.read(cx).should_poll_enrollment()
-                    } else {
-                        false
-                    }
-                });
-
-                let enroll_status = if poll_enroll_now {
-                    let api_e = api_poll.clone();
-                    Some(
-                        cx.background_executor()
-                            .spawn(async move { api_e.enrollment_status() })
-                            .await,
-                    )
-                } else {
-                    None
-                };
-
-                let stop = cx.update(|cx| {
-                    if let Some(status_res) = enroll_status {
-                        if let Some(active) = state_poll.borrow().active.as_ref() {
-                            let _ = active.window.update(cx, |_, _, cx| {
-                                active.view.update(cx, |v, cx| {
-                                    v.apply_enrollment_status(status_res, cx);
-                                });
+                        let _ = active.window.update(cx, |_, _, cx| {
+                            active.view.update(cx, |v, cx| {
+                                v.apply_enrollment_status(status_res, cx);
                             });
-                        }
+                        });
                     }
+                }
 
-                    match pending_res {
-                        Ok(Some(prompt)) => {
-                            state_poll.borrow_mut().unreachable_polls = 0;
-                            let existing = state_poll
-                                .borrow()
-                                .active
-                                .as_ref()
-                                .map(|a| (a.window, a.view.clone()));
-                            if let Some((window, view)) = existing {
-                                let updated = window.update(cx, |_, window, cx| {
-                                    view.update(cx, |v, cx| {
-                                        v.sync_prompt(prompt.clone(), window, cx)
-                                    });
-                                });
-                                if updated.is_err() {
-                                    state_poll.borrow_mut().active = None;
-                                    open_prompt_window(&api_poll, prompt, &state_poll, cx);
-                                }
-                            } else {
+                match pending_res {
+                    Ok(Some(prompt)) => {
+                        state_poll.borrow_mut().unreachable_polls = 0;
+                        let existing = state_poll
+                            .borrow()
+                            .active
+                            .as_ref()
+                            .map(|a| (a.window, a.view.clone()));
+                        if let Some((window, view)) = existing {
+                            let updated = window.update(cx, |_, window, cx| {
+                                view.update(cx, |v, cx| v.sync_prompt(prompt.clone(), window, cx));
+                            });
+                            if updated.is_err() {
+                                state_poll.borrow_mut().active = None;
                                 open_prompt_window(&api_poll, prompt, &state_poll, cx);
                             }
+                        } else {
+                            open_prompt_window(&api_poll, prompt, &state_poll, cx);
                         }
-                        Ok(None) => {
-                            state_poll.borrow_mut().unreachable_polls = 0;
+                    }
+                    Ok(None) => {
+                        state_poll.borrow_mut().unreachable_polls = 0;
+                        if let Some(active) = state_poll.borrow_mut().active.take() {
+                            let _ = active.window.update(cx, |_, window, cx| {
+                                active.view.update(cx, |v, _| v.settled = true);
+                                window.remove_window();
+                            });
+                        }
+                        if state_poll.borrow().once {
+                            cx.quit();
+                            return true;
+                        }
+                    }
+                    Err(reason) => {
+                        let count = {
+                            let mut st = state_poll.borrow_mut();
+                            st.unreachable_polls += 1;
+                            st.unreachable_polls
+                        };
+                        if count >= UNREACHABLE_POLL_LIMIT {
+                            eprintln!(
+                                "[GUI] Daemon unreachable ({}); closing the prompt client.",
+                                reason
+                            );
                             if let Some(active) = state_poll.borrow_mut().active.take() {
                                 let _ = active.window.update(cx, |_, window, cx| {
                                     active.view.update(cx, |v, _| v.settled = true);
                                     window.remove_window();
                                 });
                             }
-                        }
-                        Err(reason) => {
-                            let count = {
-                                let mut st = state_poll.borrow_mut();
-                                st.unreachable_polls += 1;
-                                st.unreachable_polls
-                            };
-                            if count >= UNREACHABLE_POLL_LIMIT {
-                                eprintln!(
-                                    "[GUI] Daemon unreachable ({}); closing the prompt client.",
-                                    reason
-                                );
-                                if let Some(active) = state_poll.borrow_mut().active.take() {
-                                    let _ = active.window.update(cx, |_, window, cx| {
-                                        active.view.update(cx, |v, _| v.settled = true);
-                                        window.remove_window();
-                                    });
-                                }
-                                cx.quit();
-                                return true;
-                            }
+                            cx.quit();
+                            return true;
                         }
                     }
-                    false
-                });
-
-                if stop {
-                    break;
                 }
-            })
-            .detach();
-        });
+                false
+            });
+
+            if stop {
+                break;
+            }
+        })
+        .detach();
+    });
 
     0
 }
@@ -306,6 +333,7 @@ struct CoordinatorState {
     active: Option<ActiveWindow>,
     unreachable_polls: u32,
     theme_mode: Rc<RefCell<ThemeMode>>,
+    once: bool,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     tray: Option<TrayState>,
 }
@@ -351,6 +379,7 @@ fn open_prompt_window(
         let view_close = view.clone();
         let api_close = api_clone.clone();
         let state_close = state_clone.clone();
+        let once_close = state_clone.borrow().once;
         window.on_window_should_close(cx, move |_, cx| {
             state_close.borrow_mut().active = None;
             let (settled, request_id, enroll_running) = {
@@ -364,12 +393,29 @@ fn open_prompt_window(
             };
             if !settled {
                 let api_bg = api_close.clone();
-                std::thread::spawn(move || {
-                    if enroll_running {
-                        let _ = api_bg.cancel_enrollment();
-                    }
-                    let _ = api_bg.reject_pending(request_id, CLOSE_REASON);
-                });
+                if once_close {
+                    cx.spawn(async move |cx| {
+                        cx.background_executor()
+                            .spawn(async move {
+                                if enroll_running {
+                                    let _ = api_bg.cancel_enrollment();
+                                }
+                                let _ = api_bg.reject_pending(request_id, CLOSE_REASON);
+                            })
+                            .await;
+                        cx.update(|cx| cx.quit());
+                    })
+                    .detach();
+                } else {
+                    std::thread::spawn(move || {
+                        if enroll_running {
+                            let _ = api_bg.cancel_enrollment();
+                        }
+                        let _ = api_bg.reject_pending(request_id, CLOSE_REASON);
+                    });
+                }
+            } else if once_close {
+                cx.quit();
             }
             true
         });
@@ -384,8 +430,9 @@ fn open_prompt_window(
     let state_done = state.clone();
     cx.spawn(async move |cx| {
         if let Ok((window, view)) = task.await {
-            cx.update(|_| {
+            cx.update(|cx| {
                 state_done.borrow_mut().active = Some(ActiveWindow { window, view });
+                cx.activate(true);
             });
         }
     })

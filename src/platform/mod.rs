@@ -13,9 +13,8 @@
 //!   startup detect an instance that is still running.
 //! * `terminate()`, `hard_terminate()` - the stop signal. Unix sends
 //!   `SIGTERM`, which lets the daemon run its shutdown path, then `SIGKILL` if it
-//!   ignores it. Windows has no equivalent of a catchable, directed signal, so both
-//!   levels map to `TerminateProcess`; the daemon cannot run cleanup there, and `--quit`
-//!   removes the pid file itself.
+//!   ignores it. Windows signals a per-PID named Win32 event first so the daemon
+//!   runs cleanup (including tray removal), then falls back to `TerminateProcess`.
 
 #[cfg(unix)]
 mod unix;
