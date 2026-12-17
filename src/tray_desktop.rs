@@ -310,7 +310,7 @@ pub fn spawn_windows_tray(
                     KillTimer(std::ptr::null_mut(), timer_id);
                 }
             }
-            MenuEvent::set_event_handler(None);
+            MenuEvent::set_event_handler::<fn(MenuEvent)>(None);
             drop(tray);
         })
         .ok()?;
