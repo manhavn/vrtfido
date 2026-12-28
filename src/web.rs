@@ -201,6 +201,13 @@ pub fn create_router(state: AppState) -> Router {
         )
         .route("/api/aaguid/profiles/{uuid}", delete(delete_aaguid_profile))
         .route("/api/aaguid/active", post(set_active_aaguid_profile))
+        .route("/vendor/jsqr.js", get(vendor_jsqr_js))
+        .route("/vendor/qrcode.js", get(vendor_qrcode_js))
+        .route("/api/totp", get(list_totp_accounts).post(add_totp_account))
+        .route("/api/totp/preview", post(preview_totp_code))
+        .route("/api/totp/{id}/increment", post(increment_totp_counter))
+        .route("/api/totp/{id}/export", get(export_totp_account))
+        .route("/api/totp/{id}", delete(delete_totp_account))
         .route("/api/autostart", get(get_autostart).post(set_autostart))
         .route("/api/database/export", get(export_database))
         .route("/api/database/export/auth", post(export_database_auth))
@@ -586,7 +593,70 @@ async fn get_settings(
     };
     let mut map = settings_map(&state.db);
     map.extend(stored);
+    // Never expose raw TOTP secrets via the generic settings endpoint.
+    map.remove(crate::totp::APP_SETTING_TOTP_ACCOUNTS);
     Json(ApiResponse::ok(map))
+}
+
+async fn list_totp_accounts(
+    State(state): State<AppState>,
+) -> Json<ApiResponse<crate::totp::TotpListResponse>> {
+    match crate::totp::list_accounts(&state.db) {
+        Ok(res) => Json(ApiResponse::ok(res)),
+        Err(e) => Json(ApiResponse::err(e)),
+    }
+}
+
+async fn add_totp_account(
+    State(state): State<AppState>,
+    Json(payload): Json<crate::totp::AddTotpRequest>,
+) -> Json<ApiResponse<crate::totp::TotpAccountView>> {
+    match crate::totp::add_account(&state.db, payload) {
+        Ok(account) => Json(ApiResponse::ok(account)),
+        Err(e) => Json(ApiResponse::err(e)),
+    }
+}
+
+async fn delete_totp_account(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Json<ApiResponse<bool>> {
+    match crate::totp::delete_account(&state.db, &id) {
+        Ok(removed) => Json(ApiResponse::ok(removed)),
+        Err(e) => Json(ApiResponse::err(e)),
+    }
+}
+
+async fn preview_totp_code(
+    Json(payload): Json<crate::totp::PreviewOtpRequest>,
+) -> Json<ApiResponse<crate::totp::PreviewOtpResponse>> {
+    match crate::totp::preview_code(payload) {
+        Ok(res) => Json(ApiResponse::ok(res)),
+        Err(e) => Json(ApiResponse::err(e)),
+    }
+}
+
+async fn increment_totp_counter(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    payload: Option<Json<crate::totp::IncrementHotpRequest>>,
+) -> Json<ApiResponse<crate::totp::TotpAccountView>> {
+    let explicit = payload.and_then(|Json(p)| p.counter);
+    match crate::totp::increment_account_counter(&state.db, &id, explicit) {
+        Ok(account) => Json(ApiResponse::ok(account)),
+        Err(e) => Json(ApiResponse::err(e)),
+    }
+}
+
+async fn export_totp_account(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Json<ApiResponse<Option<crate::totp::TotpExportView>>> {
+    match crate::totp::export_account(&state.db, &id) {
+        Ok(Some(view)) => Json(ApiResponse::ok(Some(view))),
+        Ok(None) => Json(ApiResponse::err("OTP account not found")),
+        Err(e) => Json(ApiResponse::err(e)),
+    }
 }
 
 async fn update_settings(
@@ -1289,6 +1359,183 @@ async fn index_html() -> Html<&'static str> {
         /* ---------- Desktop / mobile split ----------
            Layout is chosen from the viewport width, never from the user agent, so resizing a
            window, rotating a phone or using a tablet all behave consistently. */
+        .totp-list { display: flex; flex-direction: column; gap: 0.75rem; }
+        .totp-item {
+            background: var(--bg-secondary);
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            padding: 0.85rem 1rem;
+            display: flex;
+            flex-direction: column;
+            gap: 0.5rem;
+        }
+        .totp-item-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 0.75rem; }
+        .totp-issuer { font-weight: 700; font-size: 0.95rem; color: var(--text-main); }
+        .totp-account { font-size: 0.82rem; color: var(--text-muted); word-break: break-all; }
+        .totp-code-row { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; flex-wrap: wrap; }
+        .totp-code {
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 1.65rem;
+            font-weight: 700;
+            letter-spacing: 0.08em;
+            color: var(--accent);
+        }
+        .totp-meta { display: flex; align-items: center; gap: 0.5rem; font-size: 0.8rem; color: var(--text-muted); }
+        .totp-progress-track { background: rgba(51, 65, 85, 0.55); border-radius: 9999px; height: 5px; width: 100%; overflow: hidden; }
+        .totp-progress-fill { background: var(--accent); height: 100%; transition: width 0.35s linear; }
+        .totp-progress-fill.expiring { background: var(--danger); }
+        .otp-type-badge {
+            font-size: 0.68rem;
+            font-weight: 700;
+            text-transform: uppercase;
+            padding: 0.12rem 0.4rem;
+            border-radius: 4px;
+            background: rgba(56, 189, 248, 0.15);
+            color: var(--accent);
+            margin-left: 0.35rem;
+            vertical-align: middle;
+        }
+        .otp-type-badge.hotp { background: rgba(245, 158, 11, 0.18); color: #fbbf24; }
+        .otp-tools-row { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
+        .otp-mode-group { display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem; }
+        .otp-mode-option {
+            display: flex;
+            align-items: center;
+            gap: 0.45rem;
+            padding: 0.5rem 0.7rem;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            background: var(--bg-secondary);
+            cursor: pointer;
+            font-size: 0.85rem;
+            color: var(--text-main);
+        }
+        .otp-mode-option.active { border-color: var(--accent); background: rgba(56, 189, 248, 0.1); }
+        .otp-mode-option input { accent-color: var(--accent); margin: 0; }
+        .otp-qr-preview {
+            margin-top: 0.6rem;
+            max-width: 140px;
+            max-height: 140px;
+            border-radius: 8px;
+            border: 1px solid var(--border);
+            background: #fff;
+            padding: 4px;
+            display: block;
+        }
+        .otp-camera-wrap {
+            margin-top: 0.6rem;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            overflow: hidden;
+            background: #000;
+            position: relative;
+        }
+        .otp-camera-wrap video { width: 100%; max-height: 220px; display: block; object-fit: cover; }
+        .otp-camera-hint {
+            font-size: 0.75rem;
+            color: var(--text-muted);
+            padding: 0.35rem 0.6rem;
+            text-align: center;
+            background: var(--bg-secondary);
+        }
+        .otp-preview-box {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 0.75rem;
+            padding: 0.65rem 0.85rem;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            background: var(--bg-secondary);
+            margin-bottom: 0.65rem;
+            flex-wrap: wrap;
+        }
+        .otp-extracted-key {
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 0.85rem;
+            color: var(--text-main);
+            word-break: break-all;
+        }
+        .otp-divider { border-top: 1px solid var(--border); margin: 1rem 0; }
+        .otp-sub-title { font-size: 0.88rem; font-weight: 700; color: var(--text-main); margin-bottom: 0.25rem; }
+        .otp-params-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.6rem; }
+        .otp-error-text { font-size: 0.82rem; color: var(--danger); margin: 0.35rem 0 0; }
+        .otp-tag-box {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.45rem;
+            min-height: 2.6rem;
+            padding: 0.55rem;
+            border: 1px dashed var(--border);
+            border-radius: 8px;
+            background: var(--bg-secondary);
+            margin: 0.5rem 0 0.75rem;
+            align-items: center;
+        }
+        .otp-tag-chip {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.35rem;
+            padding: 0.25rem 0.55rem;
+            border-radius: 999px;
+            background: rgba(56, 189, 248, 0.14);
+            border: 1px solid rgba(56, 189, 248, 0.35);
+            color: var(--text-main);
+            font-size: 0.8rem;
+            cursor: grab;
+            user-select: none;
+            max-width: 100%;
+            word-break: break-all;
+        }
+        .otp-tag-chip.dragging { opacity: 0.45; }
+        .otp-tag-remove {
+            background: transparent;
+            border: none;
+            color: var(--text-muted);
+            cursor: pointer;
+            font-weight: 700;
+            padding: 0 0.15rem;
+            line-height: 1;
+        }
+        .otp-tag-remove:hover { color: var(--danger); }
+        .otp-details {
+            margin-top: 1rem;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            background: rgba(15, 23, 42, 0.35);
+            padding: 0.65rem 0.85rem;
+        }
+        .otp-details summary {
+            cursor: pointer;
+            font-weight: 600;
+            font-size: 0.88rem;
+            color: var(--text-main);
+            list-style-position: inside;
+        }
+        .otp-details[open] summary { margin-bottom: 0.75rem; }
+        .otp-section-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 0.5rem;
+            flex-wrap: wrap;
+            margin-bottom: 0.35rem;
+        }
+        .visually-hidden {
+            position: absolute;
+            width: 1px;
+            height: 1px;
+            padding: 0;
+            margin: -1px;
+            overflow: hidden;
+            clip: rect(0, 0, 0, 0);
+            white-space: nowrap;
+            border: 0;
+        }
+        @media (max-width: 560px) {
+            .otp-params-grid { grid-template-columns: 1fr 1fr; }
+        }
+
         @media (min-width: 861px) {
             .mobile-only { display: none !important; }
         }
@@ -1344,6 +1591,8 @@ async fn index_html() -> Html<&'static str> {
             .modal-actions .btn { flex: 1 1 100%; }
         }
     </style>
+    <script src="/vendor/jsqr.js"></script>
+    <script src="/vendor/qrcode.js"></script>
 </head>
 <body>
 
@@ -1391,6 +1640,7 @@ async fn index_html() -> Html<&'static str> {
         <!-- Navigation -->
         <div class="tabs">
             <button class="tab-btn active" onclick="switchTab('tab-creds')"><span data-i18n="tab.creds">🔑 Passkey Credentials</span> (<span id="credCount">0</span>)</button>
+            <button class="tab-btn" onclick="switchTab('tab-totp')"><span data-i18n="tab.totp">⏱️ Authenticator (TOTP)</span> (<span id="totpCount">0</span>)</button>
             <button class="tab-btn desktop-only" onclick="switchTab('tab-security')"><span data-i18n="tab.security">🛡️ Security & Biometrics</span></button>
             <button class="tab-btn" onclick="switchTab('tab-logs')"><span data-i18n="tab.logs">📜 Audit Trail</span></button>
             <button class="tab-btn" onclick="switchTab('tab-debug')"><span data-i18n="tab.debug">🐞 Debug Logs</span></button>
@@ -1620,6 +1870,173 @@ async fn index_html() -> Html<&'static str> {
                     <div class="form-actions">
                         <button class="btn btn-primary" onclick="addAaguidProfile()" data-i18n="aaguid.form.save">💾 Save Profile</button>
                     </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- TAB: TOTP / HOTP AUTHENTICATOR & OTP TOOLS -->
+        <div id="tab-totp" class="tab-content">
+            <div class="grid-2">
+                <div class="card">
+                    <div class="card-header">
+                        <div class="card-title" data-i18n="totp.title">⏱️ Saved Authenticator Codes (TOTP / HOTP)</div>
+                        <div class="action-bar">
+                            <button class="btn btn-secondary btn-sm" onclick="loadTotpAccounts()" data-i18n="btn.refresh">🔄 Refresh</button>
+                        </div>
+                    </div>
+                    <p class="card-subtitle" data-i18n="totp.desc">
+                        RFC 6238 (TOTP) and RFC 4226 (HOTP) accounts stored in your VrtFido database (synced across backends and backups).
+                    </p>
+                    <div id="totpList" class="totp-list"></div>
+                </div>
+
+                <div class="card">
+                    <div class="card-header">
+                        <div class="card-title" data-i18n="totp.addTitle">➕ Add Account &amp; OTP Tools</div>
+                        <div class="action-bar">
+                            <button type="button" class="btn btn-secondary btn-sm" onclick="resetOtpBuilder()" data-i18n="totp.reset">↺ Reset</button>
+                        </div>
+                    </div>
+                    <p class="card-subtitle" data-i18n="totp.addDesc">
+                        Paste a Base32 secret, otpauth:// URI, Issuer|Account|KEY text, upload a QR image, or scan with camera.
+                    </p>
+
+                    <div class="otp-tools-row" style="margin-bottom: 0.65rem;">
+                        <label class="btn btn-secondary btn-sm" for="otpQrFileInput" data-i18n="totp.chooseQr">🖼️ Choose QR image</label>
+                        <input id="otpQrFileInput" class="visually-hidden" type="file" accept="image/*,.svg,.jpg,.jpeg,.png,.bmp,.webp,.gif,.avif,.ico,.tif,.tiff" onchange="handleOtpQrFile(event)">
+                        <button type="button" class="btn btn-secondary btn-sm" id="otpCameraBtn" onclick="toggleOtpCamera()" data-i18n="totp.camera">📷 Camera</button>
+                        <label class="btn btn-secondary btn-sm" for="otpTextFileInput" data-i18n="totp.loadFile">📄 Load TXT</label>
+                        <input id="otpTextFileInput" class="visually-hidden" type="file" accept=".txt,text/plain" onchange="handleOtpTextFile(event)">
+                    </div>
+
+                    <div id="otpCameraWrap" class="otp-camera-wrap" style="display:none;">
+                        <video id="otpCameraVideo" playsinline muted></video>
+                        <div class="otp-camera-hint" data-i18n="totp.cameraHint">Place the QR code inside the camera frame</div>
+                    </div>
+                    <img id="otpQrPreviewImg" class="otp-qr-preview" alt="QR preview" style="display:none;">
+                    <p id="otpQrError" class="otp-error-text" style="display:none;"></p>
+
+                    <div class="form-group" style="margin-top: 0.75rem;">
+                        <label class="form-label" for="otpContentInput" data-i18n="totp.content">Content (Base32 / otpauth:// / tag|tag|key):</label>
+                        <textarea id="otpContentInput" class="form-control mono-code" rows="2" autocomplete="off" spellcheck="false" oninput="handleOtpContentChange()" placeholder="otpauth://totp/Issuer:account?secret=... or JBSWY3DPEHPK3PXP"></textarea>
+                    </div>
+                    <p id="otpPreviewError" class="otp-error-text" style="display:none;"></p>
+
+                    <div class="form-group">
+                        <label class="form-label" data-i18n="totp.otpType">OTP type:</label>
+                        <div class="otp-mode-group">
+                            <label class="otp-mode-option active" id="otpModeTotpLabel">
+                                <input type="radio" name="otpMode" value="totp" checked onchange="handleOtpModeChange()">
+                                <span data-i18n="totp.timeBased">Time-based (TOTP)</span>
+                            </label>
+                            <label class="otp-mode-option" id="otpModeHotpLabel">
+                                <input type="radio" name="otpMode" value="hotp" onchange="handleOtpModeChange()">
+                                <span data-i18n="totp.counterBased">Counter-based (HOTP)</span>
+                            </label>
+                        </div>
+                    </div>
+
+                    <div id="otpHotpCounterGroup" class="form-group" style="display:none;">
+                        <label class="form-label" for="otpCounterInput" data-i18n="totp.counter">Counter:</label>
+                        <div class="input-row">
+                            <input type="number" id="otpCounterInput" class="form-control" min="0" step="1" value="0" oninput="handleOtpCounterInput()">
+                            <button type="button" class="btn btn-secondary" onclick="bumpPreviewHotpCounter()">+1</button>
+                        </div>
+                    </div>
+
+                    <div class="otp-params-grid">
+                        <div class="form-group">
+                            <label class="form-label" for="totpAlgorithmInput" data-i18n="totp.form.algorithm">Algorithm:</label>
+                            <select id="totpAlgorithmInput" class="form-control" onchange="refreshOtpPreview()">
+                                <option value="SHA1" selected>SHA1</option>
+                                <option value="SHA256">SHA256</option>
+                                <option value="SHA512">SHA512</option>
+                            </select>
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label" for="totpDigitsInput" data-i18n="totp.form.digits">Digits:</label>
+                            <select id="totpDigitsInput" class="form-control" onchange="refreshOtpPreview()">
+                                <option value="6" selected>6</option>
+                                <option value="8">8</option>
+                            </select>
+                        </div>
+                        <div class="form-group" id="otpPeriodGroup">
+                            <label class="form-label" for="totpPeriodInput" data-i18n="totp.form.period">Period (s):</label>
+                            <input type="number" id="totpPeriodInput" class="form-control" min="10" max="120" value="30" oninput="refreshOtpPreview()">
+                        </div>
+                    </div>
+
+                    <div class="otp-preview-box">
+                        <div style="min-width:0; flex:1 1 auto;">
+                            <div class="form-label" style="margin-bottom:0.15rem;" data-i18n="totp.extractedKey">Extracted key</div>
+                            <div id="otpExtractedKey" class="otp-extracted-key">--</div>
+                        </div>
+                        <button type="button" class="btn btn-secondary btn-sm" id="otpCopyKeyBtn" onclick="copyOtpExtractedKey(this)" disabled data-i18n="totp.copyKey">📋 Copy key</button>
+                    </div>
+
+                    <div class="otp-preview-box">
+                        <div>
+                            <div class="form-label" style="margin-bottom:0.15rem;">
+                                <span data-i18n="totp.currentCode">Preview code</span>
+                                <span id="otpPreviewMeta" style="color:var(--text-muted); font-weight:400;"></span>
+                            </div>
+                            <div id="otpPreviewCode" class="totp-code">--- ---</div>
+                        </div>
+                        <button type="button" class="btn btn-secondary btn-sm" id="otpCopyPreviewBtn" onclick="copyOtpPreviewCode(this)" disabled data-i18n="totp.copy">📋 Copy</button>
+                        <div class="totp-progress-track" id="otpPreviewProgressTrack" style="flex-basis:100%;">
+                            <div class="totp-progress-fill" id="otpPreviewProgressFill" style="width:0%;"></div>
+                        </div>
+                    </div>
+
+                    <div class="otp-divider"></div>
+                    <div class="otp-sub-title" data-i18n="totp.generatedOtpAuth">Generated otpauth:// URI &amp; Export</div>
+                    <p class="card-subtitle" style="margin-bottom:0.6rem;" data-i18n="totp.generatedHint">
+                        Edit Issuer and Account to customize the saved record and export URI/QR files.
+                    </p>
+                    <div class="grid-2" style="gap: 0.75rem;">
+                        <div class="form-group">
+                            <label class="form-label" for="totpIssuerInput" data-i18n="totp.form.issuer">Issuer / Service:</label>
+                            <input type="text" maxlength="100" id="totpIssuerInput" class="form-control" oninput="updateGeneratedOtpAuth()" placeholder="e.g. Vultr">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label" for="totpAccountInput" data-i18n="totp.form.account">Account / Email:</label>
+                            <input type="text" maxlength="160" id="totpAccountInput" class="form-control" oninput="updateGeneratedOtpAuth()" placeholder="e.g. user@example.com">
+                        </div>
+                    </div>
+                    <div class="form-group">
+                        <textarea id="otpGeneratedUri" class="form-control mono-code" rows="2" readonly placeholder="otpauth://..."></textarea>
+                    </div>
+                    <div class="otp-tools-row" style="margin-bottom:0.85rem;">
+                        <button type="button" class="btn btn-primary" onclick="addTotpAccount()" id="otpSaveAccountBtn" disabled data-i18n="totp.form.save">💾 Save Account</button>
+                        <button type="button" class="btn btn-secondary btn-sm" onclick="copyGeneratedOtpAuth(this)" id="otpCopyUriBtn" disabled data-i18n="totp.copyUri">Copy URI</button>
+                        <button type="button" class="btn btn-secondary btn-sm" onclick="downloadOtpAuthTxt()" id="otpDlTxtBtn" disabled data-i18n="totp.dlTxt">TXT</button>
+                        <button type="button" class="btn btn-secondary btn-sm" onclick="downloadOtpAuthQrSvg()" id="otpDlSvgBtn" disabled data-i18n="totp.dlSvg">QR SVG</button>
+                        <button type="button" class="btn btn-secondary btn-sm" onclick="downloadOtpAuthQrPng()" id="otpDlPngBtn" disabled data-i18n="totp.dlPng">QR PNG</button>
+                    </div>
+
+                    <details class="otp-details" id="otpTagBuilderDetails">
+                        <summary data-i18n="totp.fileBuilderTitle">🧰 Tag Backup File Builder (tag1|tag2|tag3)</summary>
+                        <div class="otp-section-head">
+                            <span class="card-subtitle" style="margin:0;" data-i18n="totp.fileBuilderDesc">Build a pipe-delimited backup file compatible with Load TXT.</span>
+                            <button type="button" class="btn btn-secondary btn-sm" id="otpGenerateTagsBtn" onclick="generateOtpTags()" disabled data-i18n="totp.generateContent">Generate content</button>
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label" for="otpTagInput" data-i18n="totp.addTag">Add tag:</label>
+                            <div class="input-row">
+                                <input type="text" id="otpTagInput" class="form-control" onkeydown="handleOtpTagKeydown(event)" placeholder="Tag (Enter to add)">
+                                <button type="button" class="btn btn-secondary" onclick="addOtpTag()" data-i18n="totp.add">Add</button>
+                            </div>
+                        </div>
+                        <div id="otpTagBox" class="otp-tag-box" role="list" ondragover="handleOtpTagDragOver(event)" ondrop="otpDraggedTagIndex = null"></div>
+                        <div class="form-group">
+                            <label class="form-label" for="otpTagPreview" data-i18n="totp.previewContent">Preview content:</label>
+                            <textarea id="otpTagPreview" class="form-control mono-code" rows="2" readonly></textarea>
+                        </div>
+                        <div class="input-row">
+                            <input type="text" id="otpTagFilename" class="form-control" value="otp-tags.txt" oninput="sanitizeOtpFilenameInput(event)" placeholder="otp-tags.txt">
+                            <button type="button" class="btn btn-primary" id="otpTagDownloadBtn" onclick="downloadOtpTagFile()" disabled data-i18n="totp.download">Download</button>
+                        </div>
+                    </details>
                 </div>
             </div>
         </div>
@@ -2086,7 +2503,60 @@ async fn index_html() -> Html<&'static str> {
                 'aaguid.deleted': 'AAGUID profile deleted!',
                 'aaguid.confirmDelete': "Delete profile '{name}'? Existing passkeys will not be deleted.",
                 'aaguid.nameRequired': 'Please enter a profile name (1-60 characters).',
-                'aaguid.uuidRequired': 'Please enter a valid UUID.'
+                'aaguid.uuidRequired': 'Please enter a valid UUID.',
+                'tab.totp': '⏱️ Authenticator (OTP)',
+                'totp.title': '⏱️ Saved Authenticator Codes (TOTP / HOTP)',
+                'totp.desc': 'RFC 6238 (TOTP) and RFC 4226 (HOTP) accounts stored in your VrtFido database (synced across backends and backups).',
+                'totp.empty': 'No OTP accounts saved yet. Add one on the right.',
+                'totp.addTitle': '➕ Add Account & OTP Tools',
+                'totp.addDesc': 'Paste a Base32 secret, otpauth:// URI, Issuer|Account|KEY text, upload a QR image, or scan with camera.',
+                'totp.reset': '↺ Reset',
+                'totp.chooseQr': '🖼️ Choose QR image',
+                'totp.camera': '📷 Camera',
+                'totp.stop': '⏹ Stop',
+                'totp.cameraHint': 'Place the QR code inside the camera frame',
+                'totp.loadFile': '📄 Load TXT',
+                'totp.content': 'Content (Base32 / otpauth:// / tag|tag|key):',
+                'totp.otpType': 'OTP type:',
+                'totp.timeBased': 'Time-based (TOTP)',
+                'totp.counterBased': 'Counter-based (HOTP)',
+                'totp.counter': 'Counter:',
+                'totp.extractedKey': 'Extracted key',
+                'totp.copyKey': '📋 Copy key',
+                'totp.currentCode': 'Preview code',
+                'totp.generatedOtpAuth': 'Generated otpauth:// URI & Export',
+                'totp.generatedHint': 'Edit Issuer and Account to customize the saved record and export URI/QR files.',
+                'totp.copyUri': 'Copy URI',
+                'totp.dlTxt': 'TXT',
+                'totp.dlSvg': 'QR SVG',
+                'totp.dlPng': 'QR PNG',
+                'totp.loadExport': '📤 QR / Export',
+                'totp.fileBuilderTitle': '🧰 Tag Backup File Builder (tag1|tag2|tag3)',
+                'totp.fileBuilderDesc': 'Build a pipe-delimited backup file compatible with Load TXT.',
+                'totp.generateContent': 'Generate content',
+                'totp.addTag': 'Add tag:',
+                'totp.add': 'Add',
+                'totp.emptyTags': 'No tags yet. Add a tag or click Generate content.',
+                'totp.previewContent': 'Preview content:',
+                'totp.download': 'Download',
+                'totp.form.issuer': 'Issuer / Service:',
+                'totp.form.account': 'Account / Email:',
+                'totp.form.algorithm': 'Algorithm:',
+                'totp.form.digits': 'Digits:',
+                'totp.form.period': 'Period (s):',
+                'totp.form.save': '💾 Save Account',
+                'totp.copy': '📋 Copy',
+                'totp.copied': '✅ Copied',
+                'totp.delete': '🗑️ Delete',
+                'totp.added': 'OTP account saved!',
+                'totp.deleted': 'OTP account deleted.',
+                'totp.confirmDelete': "Delete OTP account '{name}'? You will no longer be able to generate codes for it here.",
+                'totp.inputRequired': 'Provide a valid Base32 secret or otpauth:// URI.',
+                'totp.qrUnsupported': 'This browser does not support QR decoding.',
+                'totp.qrNotFound': 'No QR code found in this image.',
+                'totp.qrReadError': 'Unable to read QR code from this image.',
+                'totp.cameraUnsupported': 'This browser does not support camera scanning.',
+                'totp.cameraError': 'Unable to open camera for QR scanning.'
             },
             vi: {
                 'warn.security': '⚠️ CẢNH BÁO BẢO MẬT — ỨNG DỤNG NÀY CHỈ DÀNH RIÊNG CHO CHUYÊN GIA BẢO MẬT, KHÔNG DÀNH CHO NGƯỜI DÙNG PHỔ THÔNG. Cấp quyền hoặc sử dụng ứng dụng có thể khiến toàn bộ tài khoản bị đánh cắp vĩnh viễn, không thể phục hồi. Hãy xoá ứng dụng ngay và chuyển sang một trình quản lý mật khẩu đáng tin cậy hơn. Chúng tôi không chịu trách nhiệm nếu tài khoản của bạn bị đánh cắp.',
@@ -2252,7 +2722,60 @@ async fn index_html() -> Html<&'static str> {
                 'aaguid.deleted': 'Đã xoá hồ sơ AAGUID!',
                 'aaguid.confirmDelete': "Xoá hồ sơ '{name}'? Các passkey đã tạo trước đó vẫn được giữ nguyên.",
                 'aaguid.nameRequired': 'Vui lòng nhập tên hồ sơ (1-60 ký tự).',
-                'aaguid.uuidRequired': 'Vui lòng nhập UUID hợp lệ.'
+                'aaguid.uuidRequired': 'Vui lòng nhập UUID hợp lệ.',
+                'tab.totp': '⏱️ Mã xác thực (OTP)',
+                'totp.title': '⏱️ Tài khoản đã lưu (TOTP / HOTP)',
+                'totp.desc': 'Tài khoản chuẩn RFC 6238 (TOTP) và RFC 4226 (HOTP) lưu trong cơ sở dữ liệu VrtFido (tự đồng bộ và sao lưu).',
+                'totp.empty': 'Chưa có tài khoản OTP nào. Thêm tài khoản mới ở khung bên phải.',
+                'totp.addTitle': '➕ Thêm tài khoản & Công cụ OTP',
+                'totp.addDesc': 'Dán khoá Base32, URI otpauth://, chuỗi Issuer|Account|KEY, tải ảnh QR hoặc quét bằng camera.',
+                'totp.reset': '↺ Đặt lại',
+                'totp.chooseQr': '🖼️ Chọn ảnh QR',
+                'totp.camera': '📷 Camera',
+                'totp.stop': '⏹ Dừng',
+                'totp.cameraHint': 'Đưa mã QR vào trong khung camera',
+                'totp.loadFile': '📄 Mở TXT',
+                'totp.content': 'Nội dung (Base32 / otpauth:// / tag|tag|key):',
+                'totp.otpType': 'Loại OTP:',
+                'totp.timeBased': 'Theo thời gian (TOTP)',
+                'totp.counterBased': 'Theo bộ đếm (HOTP)',
+                'totp.counter': 'Bộ đếm:',
+                'totp.extractedKey': 'Key trích xuất',
+                'totp.copyKey': '📋 Copy key',
+                'totp.currentCode': 'Mã xem trước',
+                'totp.generatedOtpAuth': 'Nội dung otpauth:// mới & Xuất file',
+                'totp.generatedHint': 'Sửa Dịch vụ và Tài khoản để tuỳ chỉnh bản ghi lưu và xuất URI/ảnh QR.',
+                'totp.copyUri': 'Copy URI',
+                'totp.dlTxt': 'TXT',
+                'totp.dlSvg': 'QR SVG',
+                'totp.dlPng': 'QR PNG',
+                'totp.loadExport': '📤 QR / Xuất',
+                'totp.fileBuilderTitle': '🧰 Tạo file backup theo tags (tag1|tag2|tag3)',
+                'totp.fileBuilderDesc': 'Tạo file tag phân cách bằng | để dùng lại với nút Mở TXT.',
+                'totp.generateContent': 'Generate content',
+                'totp.addTag': 'Thêm tag:',
+                'totp.add': 'Thêm',
+                'totp.emptyTags': 'Chưa có tag nào. Nhập tag hoặc bấm Generate content.',
+                'totp.previewContent': 'Nội dung xem trước:',
+                'totp.download': 'Tải xuống',
+                'totp.form.issuer': 'Dịch vụ / Issuer:',
+                'totp.form.account': 'Tài khoản / Email:',
+                'totp.form.algorithm': 'Thuật toán:',
+                'totp.form.digits': 'Số chữ số:',
+                'totp.form.period': 'Chu kỳ (giây):',
+                'totp.form.save': '💾 Lưu tài khoản',
+                'totp.copy': '📋 Sao chép',
+                'totp.copied': '✅ Đã chép',
+                'totp.delete': '🗑️ Xoá',
+                'totp.added': 'Đã lưu tài khoản OTP!',
+                'totp.deleted': 'Đã xoá tài khoản OTP.',
+                'totp.confirmDelete': "Xoá tài khoản OTP '{name}'? Bạn sẽ không còn tạo được mã cho tài khoản này ở đây.",
+                'totp.inputRequired': 'Vui lòng nhập khoá Base32 hoặc URI otpauth:// hợp lệ.',
+                'totp.qrUnsupported': 'Trình duyệt không hỗ trợ đọc ảnh QR.',
+                'totp.qrNotFound': 'Không tìm thấy mã QR trong ảnh này.',
+                'totp.qrReadError': 'Không thể đọc mã QR từ ảnh này.',
+                'totp.cameraUnsupported': 'Trình duyệt không hỗ trợ quét camera.',
+                'totp.cameraError': 'Không thể mở camera để quét QR.'
             }
         };
 
@@ -2304,6 +2827,7 @@ async fn index_html() -> Html<&'static str> {
             // Texts rendered by script (status, toggles, fingerprint suffix) refresh here.
             fetchStatus();
             loadCredentials();
+            loadTotpAccounts();
             if (document.getElementById('tab-profiles')?.classList.contains('active')) loadAaguidProfiles();
         }
 
@@ -2322,7 +2846,9 @@ async fn index_html() -> Html<&'static str> {
             if (targetContent) targetContent.classList.add('active');
             // Cells clipped while the panel was hidden can only be measured now.
             requestAnimationFrame(() => refreshTableLayout(targetContent));
+            if (tabId !== 'tab-totp') stopOtpCamera();
             if (tabId === 'tab-creds') loadCredentials();
+            if (tabId === 'tab-totp') { loadTotpAccounts(); renderOtpTags(); }
             if (tabId === 'tab-security') loadSecurity();
             if (tabId === 'tab-logs') loadAuditLogs();
             if (tabId === 'tab-debug') loadDebugLogs();
@@ -3215,6 +3741,825 @@ async fn index_html() -> Html<&'static str> {
                 .replace(/'/g, '&#39;');
         }
 
+        // --- TOTP / HOTP AUTHENTICATOR & OTP2FAWEB TOOLS ---
+        const OTP_QR_QUIET_ZONE = 32;
+        const OTP_BASE32_RE = /^[A-Z2-7]+=*$/;
+        let totpAccountsCache = [];
+        let totpTickTimer = null;
+        let totpLoading = false;
+        let otpExtractedSecret = '';
+        let otpPreviewRawCode = '';
+        let otpCameraStream = null;
+        let otpCameraFrameId = 0;
+        let otpCameraActive = false;
+        let otpQrPreviewUrl = '';
+        let otpTags = [];
+        let otpDraggedTagIndex = null;
+
+        function formatTotpCode(code) {
+            const s = String(code || '');
+            if (s.length === 6) return s.slice(0, 3) + ' ' + s.slice(3);
+            if (s.length === 8) return s.slice(0, 4) + ' ' + s.slice(4);
+            return s;
+        }
+
+        function sanitizeOtpFilename(val) {
+            return String(val || '').trim().replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|^\.+|-+$/g, '');
+        }
+
+        function sanitizeOtpFilenameInput(ev) {
+            ev.currentTarget.value = sanitizeOtpFilename(ev.currentTarget.value);
+        }
+
+        function getOtpMode() {
+            const checked = document.querySelector('input[name="otpMode"]:checked');
+            return checked && checked.value === 'hotp' ? 'hotp' : 'totp';
+        }
+
+        function setOtpMode(mode) {
+            const target = mode === 'hotp' ? 'hotp' : 'totp';
+            const radio = document.querySelector(`input[name="otpMode"][value="${target}"]`);
+            if (radio) radio.checked = true;
+            document.getElementById('otpModeTotpLabel')?.classList.toggle('active', target === 'totp');
+            document.getElementById('otpModeHotpLabel')?.classList.toggle('active', target === 'hotp');
+            const counterGroup = document.getElementById('otpHotpCounterGroup');
+            const periodGroup = document.getElementById('otpPeriodGroup');
+            if (counterGroup) counterGroup.style.display = target === 'hotp' ? '' : 'none';
+            if (periodGroup) periodGroup.style.display = target === 'totp' ? '' : 'none';
+        }
+
+        function normalizeBase32Client(value) {
+            return String(value || '').replace(/[\s-]/g, '').toUpperCase();
+        }
+
+        function extractBase32FromText(value) {
+            const matches = String(value || '').match(/[A-Z2-7][A-Z2-7=-]{14,}[A-Z2-7=]/gi) || [];
+            const valid = matches
+                .map(normalizeBase32Client)
+                .filter(s => s.replace(/=+$/g, '').length >= 16 && OTP_BASE32_RE.test(s));
+            valid.sort((a, b) => b.length - a.length);
+            return valid[0] || '';
+        }
+
+        function parseOtpContentClient(value) {
+            const trimmed = String(value || '').trim();
+            if (!trimmed) return { secret: '', issuer: '', account: '', mode: null, algorithm: null, digits: null, period: null, counter: null };
+            const uriStart = trimmed.toLowerCase().indexOf('otpauth://');
+            if (uriStart !== -1) {
+                const uriText = trimmed.slice(uriStart).split(/\s+/)[0];
+                try {
+                    const uri = new URL(uriText);
+                    const host = (uri.host || '').toLowerCase();
+                    const mode = host === 'hotp' ? 'hotp' : (host === 'totp' ? 'totp' : null);
+                    const label = decodeURIComponent(uri.pathname.replace(/^\//, ''));
+                    const hasColon = label.includes(':');
+                    const labelIssuer = hasColon ? label.split(':')[0].trim() : '';
+                    const labelAccount = hasColon ? label.split(':').slice(1).join(':').trim() : label.trim();
+                    const alg = (uri.searchParams.get('algorithm') || '').toUpperCase();
+                    const digitsVal = Number(uri.searchParams.get('digits'));
+                    const periodVal = Number(uri.searchParams.get('period'));
+                    const counterVal = Number(uri.searchParams.get('counter'));
+                    return {
+                        secret: normalizeBase32Client(uri.searchParams.get('secret') || '').replace(/=+$/g, ''),
+                        issuer: (uri.searchParams.get('issuer') || labelIssuer || '').trim(),
+                        account: labelAccount,
+                        mode,
+                        algorithm: ['SHA1', 'SHA256', 'SHA512'].includes(alg) ? alg : null,
+                        digits: digitsVal === 6 || digitsVal === 8 ? digitsVal : null,
+                        period: Number.isFinite(periodVal) && periodVal >= 10 && periodVal <= 120 ? Math.floor(periodVal) : null,
+                        counter: Number.isFinite(counterVal) && counterVal >= 0 ? Math.floor(counterVal) : null
+                    };
+                } catch {
+                    return { secret: '', issuer: '', account: '', mode: null, algorithm: null, digits: null, period: null, counter: null };
+                }
+            }
+            if (trimmed.includes('|')) {
+                const parts = trimmed.split('|').map(p => p.trim()).filter(Boolean);
+                const secret = [...parts].reverse().map(extractBase32FromText).find(Boolean) || '';
+                if (secret) {
+                    return {
+                        secret: secret.replace(/=+$/g, ''),
+                        issuer: parts.length > 1 ? parts[0] : '',
+                        account: parts.length > 2 ? parts[1] : '',
+                        mode: null, algorithm: null, digits: null, period: null, counter: null
+                    };
+                }
+            }
+            const direct = extractBase32FromText(trimmed);
+            return { secret: direct.replace(/=+$/g, ''), issuer: '', account: '', mode: null, algorithm: null, digits: null, period: null, counter: null };
+        }
+
+        function base32ToBytesClient(base32) {
+            const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+            const clean = String(base32 || '').replace(/=+$/g, '');
+            const bytes = [];
+            let bits = 0, value = 0;
+            for (const ch of clean) {
+                const idx = alphabet.indexOf(ch);
+                if (idx === -1) throw new Error('Invalid Base32 character: ' + ch);
+                value = (value << 5) | idx;
+                bits += 5;
+                if (bits >= 8) {
+                    bytes.push((value >>> (bits - 8)) & 255);
+                    bits -= 8;
+                }
+            }
+            return new Uint8Array(bytes);
+        }
+
+        function buildGeneratedOtpAuthUri() {
+            if (!otpExtractedSecret) return '';
+            const mode = getOtpMode();
+            const issuer = document.getElementById('totpIssuerInput').value.trim();
+            const account = document.getElementById('totpAccountInput').value.trim();
+            const alg = document.getElementById('totpAlgorithmInput').value || 'SHA1';
+            const digits = Number(document.getElementById('totpDigitsInput').value || 6);
+            const period = Math.max(10, Math.min(120, Number(document.getElementById('totpPeriodInput').value || 30)));
+            const counter = Math.max(0, Math.floor(Number(document.getElementById('otpCounterInput').value || 0)));
+            const labelParts = [issuer, account].filter(Boolean).map(encodeURIComponent);
+            const params = new URLSearchParams({ secret: otpExtractedSecret, digits: String(digits) });
+            if (issuer) params.set('issuer', issuer);
+            if (alg !== 'SHA1') params.set('algorithm', alg);
+            if (mode === 'totp') params.set('period', String(period));
+            else params.set('counter', String(counter));
+            return `otpauth://${mode}/${labelParts.join(':') || 'OTP'}?${params.toString()}`;
+        }
+
+        function getOtpExportBaseName() {
+            const issuer = document.getElementById('totpIssuerInput').value.trim();
+            const account = document.getElementById('totpAccountInput').value.trim();
+            return sanitizeOtpFilename([issuer, account].filter(Boolean).join('-')) || 'otp-auth';
+        }
+
+        function updateGeneratedOtpAuth() {
+            const uri = buildGeneratedOtpAuthUri();
+            const uriEl = document.getElementById('otpGeneratedUri');
+            if (uriEl) uriEl.value = uri;
+            const hasSecret = !!otpExtractedSecret;
+            for (const id of ['otpCopyKeyBtn', 'otpSaveAccountBtn', 'otpCopyUriBtn', 'otpDlTxtBtn', 'otpDlSvgBtn', 'otpDlPngBtn', 'otpGenerateTagsBtn']) {
+                const el = document.getElementById(id);
+                if (el) el.disabled = !hasSecret;
+            }
+            const keyEl = document.getElementById('otpExtractedKey');
+            if (keyEl) keyEl.textContent = otpExtractedSecret || '--';
+        }
+
+        function handleOtpContentChange() {
+            const raw = document.getElementById('otpContentInput').value;
+            const parsed = parseOtpContentClient(raw);
+            otpExtractedSecret = parsed.secret;
+            if (parsed.issuer) document.getElementById('totpIssuerInput').value = parsed.issuer;
+            if (parsed.account) document.getElementById('totpAccountInput').value = parsed.account;
+            if (parsed.mode) setOtpMode(parsed.mode);
+            if (parsed.algorithm) document.getElementById('totpAlgorithmInput').value = parsed.algorithm;
+            if (parsed.digits) document.getElementById('totpDigitsInput').value = String(parsed.digits);
+            if (parsed.period) document.getElementById('totpPeriodInput').value = String(parsed.period);
+            if (parsed.counter !== null) document.getElementById('otpCounterInput').value = String(parsed.counter);
+            updateGeneratedOtpAuth();
+            refreshOtpPreview();
+        }
+
+        function handleOtpModeChange() {
+            setOtpMode(getOtpMode());
+            updateGeneratedOtpAuth();
+            refreshOtpPreview();
+        }
+
+        function handleOtpCounterInput() {
+            const el = document.getElementById('otpCounterInput');
+            const val = Number(el.value);
+            if (!Number.isFinite(val) || val < 0) el.value = '0';
+            else el.value = String(Math.floor(val));
+            updateGeneratedOtpAuth();
+            refreshOtpPreview();
+        }
+
+        function bumpPreviewHotpCounter() {
+            const el = document.getElementById('otpCounterInput');
+            const next = Math.max(0, Math.floor(Number(el.value || 0)) + 1);
+            el.value = String(next);
+            updateGeneratedOtpAuth();
+            refreshOtpPreview();
+        }
+
+        async function refreshOtpPreview() {
+            const codeEl = document.getElementById('otpPreviewCode');
+            const metaEl = document.getElementById('otpPreviewMeta');
+            const errEl = document.getElementById('otpPreviewError');
+            const copyBtn = document.getElementById('otpCopyPreviewBtn');
+            const fillEl = document.getElementById('otpPreviewProgressFill');
+            const trackEl = document.getElementById('otpPreviewProgressTrack');
+
+            if (!otpExtractedSecret) {
+                otpPreviewRawCode = '';
+                if (codeEl) codeEl.textContent = '--- ---';
+                if (metaEl) metaEl.textContent = '';
+                if (errEl) { errEl.style.display = 'none'; errEl.textContent = ''; }
+                if (copyBtn) copyBtn.disabled = true;
+                if (fillEl) fillEl.style.width = '0%';
+                return;
+            }
+
+            const mode = getOtpMode();
+            const alg = document.getElementById('totpAlgorithmInput').value || 'SHA1';
+            const digits = Number(document.getElementById('totpDigitsInput').value || 6);
+            const period = Math.max(10, Math.min(120, Number(document.getElementById('totpPeriodInput').value || 30)));
+            const counterVal = Math.max(0, Math.floor(Number(document.getElementById('otpCounterInput').value || 0)));
+
+            try {
+                let code = '';
+                let remaining = 0;
+                if (window.crypto && window.crypto.subtle) {
+                    const keyBytes = base32ToBytesClient(otpExtractedSecret);
+                    const hashName = alg === 'SHA256' ? 'SHA-256' : (alg === 'SHA512' ? 'SHA-512' : 'SHA-1');
+                    const key = await crypto.subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: hashName }, false, ['sign']);
+                    const nowSec = Math.floor(Date.now() / 1000);
+                    const stepCounter = mode === 'totp' ? Math.floor(nowSec / period) : counterVal;
+                    remaining = mode === 'totp' ? period - (nowSec % period) : 0;
+                    const buf = new ArrayBuffer(8);
+                    const view = new DataView(buf);
+                    view.setUint32(0, Math.floor(stepCounter / 0x100000000));
+                    view.setUint32(4, stepCounter >>> 0);
+                    const mac = new Uint8Array(await crypto.subtle.sign('HMAC', key, buf));
+                    const offset = mac[mac.length - 1] & 0x0f;
+                    const binary =
+                        ((mac[offset] & 0x7f) << 24) |
+                        ((mac[offset + 1] & 0xff) << 16) |
+                        ((mac[offset + 2] & 0xff) << 8) |
+                        (mac[offset + 3] & 0xff);
+                    code = String(binary % Math.pow(10, digits)).padStart(digits, '0');
+                } else {
+                    const res = await fetch('/api/totp/preview', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ secret: otpExtractedSecret, otp_type: mode, algorithm: alg, digits, period, counter: counterVal })
+                    });
+                    const json = await res.json();
+                    if (!json.success || !json.data) throw new Error(json.error || 'Preview failed');
+                    code = json.data.code;
+                    remaining = json.data.remaining_seconds || 0;
+                }
+
+                otpPreviewRawCode = code;
+                if (codeEl) codeEl.textContent = formatTotpCode(code);
+                if (copyBtn) copyBtn.disabled = false;
+                if (errEl) { errEl.style.display = 'none'; errEl.textContent = ''; }
+                if (mode === 'totp') {
+                    if (metaEl) metaEl.textContent = ` · ${remaining}s / ${period}s`;
+                    if (trackEl) trackEl.style.display = '';
+                    if (fillEl) {
+                        fillEl.style.width = `${Math.max(0, Math.min(100, Math.round((remaining / period) * 100)))}%`;
+                        fillEl.classList.toggle('expiring', remaining <= 5);
+                    }
+                } else {
+                    if (metaEl) metaEl.textContent = ` · #${counterVal}`;
+                    if (trackEl) trackEl.style.display = 'none';
+                }
+            } catch (e) {
+                otpPreviewRawCode = '';
+                if (codeEl) codeEl.textContent = '--- ---';
+                if (copyBtn) copyBtn.disabled = true;
+                if (errEl) { errEl.style.display = ''; errEl.textContent = String(e.message || e); }
+            }
+        }
+
+        function resetOtpBuilder() {
+            stopOtpCamera();
+            if (otpQrPreviewUrl) { URL.revokeObjectURL(otpQrPreviewUrl); otpQrPreviewUrl = ''; }
+            const img = document.getElementById('otpQrPreviewImg');
+            if (img) { img.style.display = 'none'; img.removeAttribute('src'); }
+            const qrErr = document.getElementById('otpQrError');
+            if (qrErr) { qrErr.style.display = 'none'; qrErr.textContent = ''; }
+            document.getElementById('otpContentInput').value = '';
+            document.getElementById('totpIssuerInput').value = '';
+            document.getElementById('totpAccountInput').value = '';
+            document.getElementById('totpAlgorithmInput').value = 'SHA1';
+            document.getElementById('totpDigitsInput').value = '6';
+            document.getElementById('totpPeriodInput').value = '30';
+            document.getElementById('otpCounterInput').value = '0';
+            setOtpMode('totp');
+            otpExtractedSecret = '';
+            otpPreviewRawCode = '';
+            otpTags = [];
+            document.getElementById('otpTagInput').value = '';
+            document.getElementById('otpTagFilename').value = 'otp-tags.txt';
+            renderOtpTags();
+            updateGeneratedOtpAuth();
+            refreshOtpPreview();
+        }
+
+        function showOtpQrError(msg) {
+            const el = document.getElementById('otpQrError');
+            if (!el) return;
+            if (msg) { el.textContent = msg; el.style.display = ''; }
+            else { el.textContent = ''; el.style.display = 'none'; }
+        }
+
+        async function normalizeQrSvgFile(file) {
+            const isSvg = file.type === 'image/svg+xml' || file.name.toLowerCase().endsWith('.svg');
+            if (!isSvg) return { file, isSvg: false };
+            const svgText = await file.text();
+            const viewBox = svgText.match(/viewBox=["']\s*[-\d.]+\s+[-\d.]+\s+([\d.]+)\s+([\d.]+)\s*["']/i);
+            if (!viewBox || /<svg\b[^>]*\swidth=/i.test(svgText) || /<svg\b[^>]*\sheight=/i.test(svgText)) {
+                return { file, isSvg: true };
+            }
+            const size = Math.max(Number(viewBox[1]), Number(viewBox[2]));
+            if (!Number.isFinite(size) || size <= 0) return { file, isSvg: true };
+            const patched = svgText.replace(/<svg\b/i, `<svg width="${size}px" height="${size}px"`);
+            return { file: new File([patched], file.name, { type: 'image/svg+xml' }), isSvg: true };
+        }
+
+        function loadHtmlImage(src) {
+            return new Promise((resolve, reject) => {
+                const img = new Image();
+                img.onload = () => resolve(img);
+                img.onerror = () => reject(new Error(t('totp.qrReadError')));
+                img.src = src;
+            });
+        }
+
+        async function handleOtpQrFile(event) {
+            const input = event.currentTarget;
+            const rawFile = input.files && input.files[0];
+            showOtpQrError('');
+            if (!rawFile) return;
+            try {
+                if (typeof window.jsQR !== 'function') throw new Error(t('totp.qrUnsupported'));
+                if (otpQrPreviewUrl) URL.revokeObjectURL(otpQrPreviewUrl);
+                const { file, isSvg } = await normalizeQrSvgFile(rawFile);
+                otpQrPreviewUrl = URL.createObjectURL(file);
+                const previewImg = document.getElementById('otpQrPreviewImg');
+                if (previewImg) { previewImg.src = otpQrPreviewUrl; previewImg.style.display = 'block'; }
+
+                const canvas = document.createElement('canvas');
+                const ctx = canvas.getContext('2d', { willReadFrequently: true });
+                if (!ctx) throw new Error(t('totp.qrUnsupported'));
+
+                const draw = (src, w, h) => {
+                    canvas.width = w + OTP_QR_QUIET_ZONE * 2;
+                    canvas.height = h + OTP_QR_QUIET_ZONE * 2;
+                    ctx.fillStyle = '#fff';
+                    ctx.fillRect(0, 0, canvas.width, canvas.height);
+                    ctx.drawImage(src, OTP_QR_QUIET_ZONE, OTP_QR_QUIET_ZONE, w, h);
+                };
+
+                try {
+                    if (isSvg) throw new Error('use img element for svg');
+                    const bitmap = await createImageBitmap(file);
+                    draw(bitmap, bitmap.width, bitmap.height);
+                    bitmap.close();
+                } catch {
+                    const img = await loadHtmlImage(otpQrPreviewUrl);
+                    draw(img, img.naturalWidth, img.naturalHeight);
+                }
+
+                const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+                const result = window.jsQR(imgData.data, imgData.width, imgData.height);
+                if (!result || !result.data) throw new Error(t('totp.qrNotFound'));
+                document.getElementById('otpContentInput').value = result.data;
+                handleOtpContentChange();
+            } catch (e) {
+                showOtpQrError(String(e.message || e));
+            } finally {
+                input.value = '';
+            }
+        }
+
+        async function handleOtpTextFile(event) {
+            const input = event.currentTarget;
+            const file = input.files && input.files[0];
+            if (!file) return;
+            try {
+                document.getElementById('otpContentInput').value = await file.text();
+                handleOtpContentChange();
+            } catch (e) {
+                showOtpQrError(String(e.message || e));
+            } finally {
+                input.value = '';
+            }
+        }
+
+        async function toggleOtpCamera() {
+            if (otpCameraActive) { stopOtpCamera(); return; }
+            showOtpQrError('');
+            try {
+                if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof window.jsQR !== 'function') {
+                    throw new Error(t('totp.cameraUnsupported'));
+                }
+                const video = document.getElementById('otpCameraVideo');
+                const wrap = document.getElementById('otpCameraWrap');
+                const btn = document.getElementById('otpCameraBtn');
+                otpCameraActive = true;
+                if (wrap) wrap.style.display = 'block';
+                if (btn) btn.textContent = t('totp.stop');
+                otpCameraStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' } }, audio: false });
+                video.srcObject = otpCameraStream;
+                await video.play();
+                scanOtpCameraFrame();
+            } catch (e) {
+                stopOtpCamera();
+                showOtpQrError(String(e.message || e || t('totp.cameraError')));
+            }
+        }
+
+        function stopOtpCamera() {
+            if (otpCameraFrameId) { cancelAnimationFrame(otpCameraFrameId); otpCameraFrameId = 0; }
+            if (otpCameraStream) { otpCameraStream.getTracks().forEach(tr => tr.stop()); otpCameraStream = null; }
+            otpCameraActive = false;
+            const video = document.getElementById('otpCameraVideo');
+            if (video) video.srcObject = null;
+            const wrap = document.getElementById('otpCameraWrap');
+            if (wrap) wrap.style.display = 'none';
+            const btn = document.getElementById('otpCameraBtn');
+            if (btn) btn.textContent = t('totp.camera');
+        }
+
+        function scanOtpCameraFrame() {
+            if (!otpCameraActive) return;
+            const video = document.getElementById('otpCameraVideo');
+            if (video && video.videoWidth > 0 && video.videoHeight > 0 && typeof window.jsQR === 'function') {
+                const canvas = document.createElement('canvas');
+                const ctx = canvas.getContext('2d', { willReadFrequently: true });
+                if (ctx) {
+                    canvas.width = video.videoWidth;
+                    canvas.height = video.videoHeight;
+                    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+                    const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+                    const result = window.jsQR(imgData.data, imgData.width, imgData.height);
+                    if (result && result.data) {
+                        document.getElementById('otpContentInput').value = result.data;
+                        stopOtpCamera();
+                        handleOtpContentChange();
+                        return;
+                    }
+                }
+            }
+            otpCameraFrameId = requestAnimationFrame(scanOtpCameraFrame);
+        }
+
+        function downloadOtpBlob(content, filename, mime) {
+            const blob = new Blob([content], { type: mime });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = filename;
+            document.body.appendChild(a);
+            a.click();
+            setTimeout(() => { document.body.removeChild(a); URL.revokeObjectURL(url); }, 0);
+        }
+
+        function createQrInstanceForUri(uri) {
+            if (typeof window.qrcode !== 'function') throw new Error('QR generator unavailable');
+            const qr = window.qrcode(0, 'M');
+            qr.addData(uri);
+            qr.make();
+            return qr;
+        }
+
+        async function copyOtpExtractedKey(btn) {
+            if (!otpExtractedSecret) return;
+            await copyTotpCode(otpExtractedSecret, btn);
+        }
+
+        async function copyOtpPreviewCode(btn) {
+            if (!otpPreviewRawCode) return;
+            await copyTotpCode(otpPreviewRawCode, btn);
+        }
+
+        async function copyGeneratedOtpAuth(btn) {
+            const uri = buildGeneratedOtpAuthUri();
+            if (!uri) return;
+            await copyTotpCode(uri, btn);
+        }
+
+        function downloadOtpAuthTxt() {
+            const uri = buildGeneratedOtpAuthUri();
+            if (!uri) return;
+            downloadOtpBlob(uri, `${getOtpExportBaseName()}.txt`, 'text/plain;charset=utf-8');
+        }
+
+        function downloadOtpAuthQrSvg() {
+            const uri = buildGeneratedOtpAuthUri();
+            if (!uri) return;
+            const qr = createQrInstanceForUri(uri);
+            downloadOtpBlob(qr.createSvgTag({ cellSize: 8, margin: 4 }), `${getOtpExportBaseName()}.svg`, 'image/svg+xml;charset=utf-8');
+        }
+
+        async function downloadOtpAuthQrPng() {
+            const uri = buildGeneratedOtpAuthUri();
+            if (!uri) return;
+            const qr = createQrInstanceForUri(uri);
+            const cellSize = 8, margin = cellSize * 4;
+            const size = qr.getModuleCount() * cellSize + margin * 2;
+            const canvas = document.createElement('canvas');
+            const ctx = canvas.getContext('2d');
+            if (!ctx) return;
+            canvas.width = size;
+            canvas.height = size;
+            ctx.fillStyle = '#fff';
+            ctx.fillRect(0, 0, size, size);
+            ctx.translate(margin, margin);
+            qr.renderTo2dContext(ctx, cellSize);
+            const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+            if (blob) downloadOtpBlob(blob, `${getOtpExportBaseName()}.png`, 'image/png');
+        }
+
+        // --- TAG BACKUP FILE BUILDER ---
+        function renderOtpTags() {
+            const box = document.getElementById('otpTagBox');
+            const previewEl = document.getElementById('otpTagPreview');
+            const dlBtn = document.getElementById('otpTagDownloadBtn');
+            const previewText = otpTags.join('|');
+            if (previewEl) previewEl.value = previewText;
+            if (dlBtn) dlBtn.disabled = !previewText;
+            if (!box) return;
+            if (!otpTags.length) {
+                box.innerHTML = `<span class="card-subtitle" style="margin:0;">${escapeHtml(t('totp.emptyTags'))}</span>`;
+                return;
+            }
+            box.innerHTML = otpTags.map((tag, i) => `
+                <div class="otp-tag-chip" role="listitem" draggable="true" data-idx="${i}"
+                     ondragstart="handleOtpTagDragStart(event, ${i})"
+                     ondragend="otpDraggedTagIndex = null">
+                    <span>${escapeHtml(tag)}</span>
+                    <button type="button" class="otp-tag-remove" onclick="event.stopPropagation(); removeOtpTag(${i})">×</button>
+                </div>
+            `).join('');
+        }
+
+        function addOtpTag() {
+            const input = document.getElementById('otpTagInput');
+            const items = String(input.value || '').split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
+            if (!items.length) return;
+            otpTags = otpTags.concat(items);
+            input.value = '';
+            renderOtpTags();
+        }
+
+        function handleOtpTagKeydown(ev) {
+            if (ev.key !== 'Enter') return;
+            ev.preventDefault();
+            addOtpTag();
+        }
+
+        function removeOtpTag(index) {
+            otpTags = otpTags.filter((_, i) => i !== index);
+            renderOtpTags();
+        }
+
+        function handleOtpTagDragStart(ev, idx) {
+            otpDraggedTagIndex = idx;
+            ev.dataTransfer?.setData('text/plain', otpTags[idx]);
+        }
+
+        function handleOtpTagDragOver(ev) {
+            ev.preventDefault();
+            if (otpDraggedTagIndex === null) return;
+            const box = ev.currentTarget;
+            const hovered = ev.target.closest('.otp-tag-chip');
+            let dropIdx = otpTags.length;
+            if (hovered && box.contains(hovered)) {
+                const els = Array.from(box.querySelectorAll('.otp-tag-chip'));
+                const hIdx = els.indexOf(hovered);
+                if (hIdx !== -1) {
+                    const rect = hovered.getBoundingClientRect();
+                    dropIdx = hIdx + (ev.clientY > rect.top + rect.height / 2 ? 1 : 0);
+                }
+            }
+            const nextIdx = dropIdx > otpDraggedTagIndex ? dropIdx - 1 : dropIdx;
+            if (nextIdx < 0 || nextIdx >= otpTags.length || nextIdx === otpDraggedTagIndex) return;
+            const next = otpTags.slice();
+            const [moved] = next.splice(otpDraggedTagIndex, 1);
+            next.splice(nextIdx, 0, moved);
+            otpTags = next;
+            otpDraggedTagIndex = nextIdx;
+            renderOtpTags();
+        }
+
+        function generateOtpTags() {
+            const issuer = document.getElementById('totpIssuerInput').value.trim();
+            const account = document.getElementById('totpAccountInput').value.trim();
+            otpTags = [issuer, account, otpExtractedSecret].filter(Boolean);
+            const nameParts = ['otp-tags', issuer, account].filter(Boolean).join('-');
+            document.getElementById('otpTagFilename').value = `${sanitizeOtpFilename(nameParts) || 'otp-tags'}.txt`;
+            renderOtpTags();
+        }
+
+        function downloadOtpTagFile() {
+            const preview = otpTags.join('|');
+            if (!preview) return;
+            const safeName = sanitizeOtpFilename(document.getElementById('otpTagFilename').value) || 'otp-tags.txt';
+            downloadOtpBlob(preview, safeName, 'text/plain;charset=utf-8');
+        }
+
+        // --- SAVED ACCOUNTS LIST (DB-BACKED) ---
+        function renderTotpAccounts() {
+            const listEl = document.getElementById('totpList');
+            const countEl = document.getElementById('totpCount');
+            if (countEl) countEl.textContent = String(totpAccountsCache.length);
+            if (!listEl) return;
+
+            if (!totpAccountsCache.length) {
+                listEl.innerHTML = `<p class="card-subtitle" style="margin: 0.5rem 0;">${escapeHtml(t('totp.empty'))}</p>`;
+                return;
+            }
+
+            listEl.innerHTML = totpAccountsCache.map(acc => {
+                const isHotp = acc.otp_type === 'hotp';
+                const title = acc.issuer || acc.account_name || 'Account';
+                const subtitle = acc.issuer && acc.account_name ? acc.account_name : '';
+                const pct = isHotp ? 0 : Math.max(0, Math.min(100, Math.round((acc.remaining_seconds / Math.max(1, acc.period)) * 100)));
+                const expiring = !isHotp && acc.remaining_seconds <= 5 ? ' expiring' : '';
+                const deleteLabel = (acc.issuer ? acc.issuer + ' — ' : '') + acc.account_name;
+                const badgeCls = isHotp ? 'otp-type-badge hotp' : 'otp-type-badge';
+                const metaRight = isHotp
+                    ? `<span data-totp-cnt="${escapeHtml(acc.id)}">#${Number(acc.counter || 0)}</span>`
+                    : `<span data-totp-rem="${escapeHtml(acc.id)}">${acc.remaining_seconds}s</span>`;
+                const hotpBtn = isHotp
+                    ? `<button type="button" class="btn btn-secondary btn-sm" onclick="incrementSavedHotp('${escapeHtml(acc.id)}')">+1</button>`
+                    : '';
+                const track = isHotp
+                    ? ''
+                    : `<div class="totp-progress-track"><div class="totp-progress-fill${expiring}" data-totp-bar="${escapeHtml(acc.id)}" style="width: ${pct}%;"></div></div>`;
+                return `
+                    <div class="totp-item" data-totp-id="${escapeHtml(acc.id)}">
+                        <div class="totp-item-header">
+                            <div>
+                                <div class="totp-issuer">${escapeHtml(title)}<span class="${badgeCls}">${isHotp ? 'HOTP' : 'TOTP'}</span></div>
+                                ${subtitle ? `<div class="totp-account">${escapeHtml(subtitle)}</div>` : ''}
+                            </div>
+                            <div class="totp-meta">
+                                <span>${escapeHtml(acc.algorithm)} · ${acc.digits}d</span>
+                                ${metaRight}
+                            </div>
+                        </div>
+                        <div class="totp-code-row">
+                            <span class="totp-code">${escapeHtml(formatTotpCode(acc.code))}</span>
+                            <div class="action-bar" style="gap: 0.35rem; flex-wrap: wrap;">
+                                ${hotpBtn}
+                                <button type="button" class="btn btn-secondary btn-sm" onclick="copyTotpCode('${escapeHtml(acc.code)}', this)">${escapeHtml(t('totp.copy'))}</button>
+                                <button type="button" class="btn btn-secondary btn-sm" onclick="loadSavedOtpToBuilder('${escapeHtml(acc.id)}')">${escapeHtml(t('totp.loadExport'))}</button>
+                                <button type="button" class="btn btn-danger btn-sm" onclick="deleteTotpAccount('${escapeHtml(acc.id)}', '${escapeHtml(deleteLabel).replace(/'/g, '&#39;')}')">${escapeHtml(t('totp.delete'))}</button>
+                            </div>
+                        </div>
+                        ${track}
+                    </div>
+                `;
+            }).join('');
+        }
+
+        async function loadTotpAccounts() {
+            if (totpLoading) return;
+            totpLoading = true;
+            try {
+                const res = await fetch('/api/totp');
+                const json = await res.json();
+                if (!json.success || !json.data) throw new Error(json.error || 'Failed to load OTP accounts');
+                totpAccountsCache = Array.isArray(json.data.accounts) ? json.data.accounts : [];
+                renderTotpAccounts();
+            } catch (e) {
+                const listEl = document.getElementById('totpList');
+                if (listEl) listEl.innerHTML = `<p class="card-subtitle" style="color:var(--danger);">${escapeHtml(t('common.error'))}: ${escapeHtml(String(e.message || e))}</p>`;
+            } finally {
+                totpLoading = false;
+            }
+        }
+
+        async function incrementSavedHotp(id) {
+            try {
+                const res = await fetch(`/api/totp/${encodeURIComponent(id)}/increment`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: '{}'
+                });
+                const json = await res.json();
+                if (!json.success) throw new Error(json.error || 'Failed to increment counter');
+                await loadTotpAccounts();
+            } catch (e) {
+                alert(t('common.error') + ': ' + String(e.message || e));
+            }
+        }
+
+        async function loadSavedOtpToBuilder(id) {
+            try {
+                const res = await fetch(`/api/totp/${encodeURIComponent(id)}/export`);
+                const json = await res.json();
+                if (!json.success || !json.data) throw new Error(json.error || 'Failed to load account');
+                const d = json.data;
+                document.getElementById('otpContentInput').value = d.otpauth_uri;
+                otpExtractedSecret = d.secret_base32;
+                document.getElementById('totpIssuerInput').value = d.issuer || '';
+                document.getElementById('totpAccountInput').value = d.account_name || '';
+                document.getElementById('totpAlgorithmInput').value = d.algorithm || 'SHA1';
+                document.getElementById('totpDigitsInput').value = String(d.digits || 6);
+                document.getElementById('totpPeriodInput').value = String(d.period || 30);
+                document.getElementById('otpCounterInput').value = String(d.counter || 0);
+                setOtpMode(d.otp_type || 'totp');
+                updateGeneratedOtpAuth();
+                refreshOtpPreview();
+            } catch (e) {
+                alert(t('common.error') + ': ' + String(e.message || e));
+            }
+        }
+
+        function tickTotpCountdowns() {
+            const tabActive = document.getElementById('tab-totp')?.classList.contains('active');
+            if (!tabActive) return;
+            if (otpExtractedSecret && getOtpMode() === 'totp') refreshOtpPreview();
+            if (!totpAccountsCache.length) return;
+            let needReload = false;
+            for (const acc of totpAccountsCache) {
+                if (acc.otp_type === 'hotp') continue;
+                acc.remaining_seconds = Math.max(0, Number(acc.remaining_seconds || 0) - 1);
+                if (acc.remaining_seconds === 0) {
+                    needReload = true;
+                }
+                const remEl = document.querySelector(`[data-totp-rem="${CSS.escape(acc.id)}"]`);
+                if (remEl) remEl.textContent = `${acc.remaining_seconds}s`;
+                const barEl = document.querySelector(`[data-totp-bar="${CSS.escape(acc.id)}"]`);
+                if (barEl) {
+                    const pct = Math.max(0, Math.min(100, Math.round((acc.remaining_seconds / Math.max(1, acc.period)) * 100)));
+                    barEl.style.width = `${pct}%`;
+                    barEl.classList.toggle('expiring', acc.remaining_seconds <= 5);
+                }
+            }
+            if (needReload) loadTotpAccounts();
+        }
+
+        function startTotpTimer() {
+            if (totpTickTimer) clearInterval(totpTickTimer);
+            totpTickTimer = setInterval(tickTotpCountdowns, 1000);
+        }
+
+        function stopTotpTimer() {
+            if (totpTickTimer) {
+                clearInterval(totpTickTimer);
+                totpTickTimer = null;
+            }
+        }
+
+        async function addTotpAccount() {
+            if (!otpExtractedSecret) {
+                alert(t('totp.inputRequired'));
+                return;
+            }
+            const otp_type = getOtpMode();
+            const issuer = document.getElementById('totpIssuerInput').value.trim();
+            const account_name = document.getElementById('totpAccountInput').value.trim();
+            const algorithm = document.getElementById('totpAlgorithmInput').value;
+            const digits = Number(document.getElementById('totpDigitsInput').value || 6);
+            const period = Number(document.getElementById('totpPeriodInput').value || 30);
+            const counter = Math.max(0, Math.floor(Number(document.getElementById('otpCounterInput').value || 0)));
+
+            try {
+                const res = await fetch('/api/totp', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        otp_type,
+                        issuer: issuer || null,
+                        account_name: account_name || null,
+                        secret: otpExtractedSecret,
+                        algorithm,
+                        digits,
+                        period,
+                        counter
+                    })
+                });
+                const json = await res.json();
+                if (!json.success) throw new Error(json.error || 'Failed to save OTP account');
+                alert(t('totp.added'));
+                await loadTotpAccounts();
+            } catch (e) {
+                alert(t('common.error') + ': ' + String(e.message || e));
+            }
+        }
+
+        async function deleteTotpAccount(id, label) {
+            if (!confirm(t('totp.confirmDelete', { name: label }))) return;
+            try {
+                const res = await fetch(`/api/totp/${encodeURIComponent(id)}`, { method: 'DELETE' });
+                const json = await res.json();
+                if (!json.success) throw new Error(json.error || 'Failed to delete TOTP account');
+                await loadTotpAccounts();
+            } catch (e) {
+                alert(t('common.error') + ': ' + String(e.message || e));
+            }
+        }
+
+        async function copyTotpCode(code, btn) {
+            try {
+                await navigator.clipboard.writeText(String(code));
+                if (btn) {
+                    const prev = btn.textContent;
+                    btn.textContent = t('totp.copied');
+                    setTimeout(() => { btn.textContent = prev; }, 1200);
+                }
+            } catch (e) {
+                prompt(t('totp.copy'), String(code));
+            }
+        }
+
         // Init: resolve the stored language first so the first paint is already localized.
         (async () => {
             await loadSettings();
@@ -3222,6 +4567,7 @@ async fn index_html() -> Html<&'static str> {
             MOBILE_QUERY.addEventListener('change', () => requestAnimationFrame(() => refreshTableLayout()));
             fetchStatus();
             loadCredentials();
+            loadTotpAccounts();
         })();
         let statusPollInterval = null;
         function startStatusPolling() {
@@ -3249,15 +4595,19 @@ async fn index_html() -> Html<&'static str> {
             if (document.hidden) {
                 stopStatusPolling();
                 stopPendingPolling();
+                stopTotpTimer();
             } else {
                 fetchStatus();
                 pollPendingVerification();
+                if (document.getElementById('tab-totp')?.classList.contains('active')) loadTotpAccounts();
                 startStatusPolling();
                 startPendingPolling();
+                startTotpTimer();
             }
         });
         startStatusPolling();
         startPendingPolling();
+        startTotpTimer();
     </script>
 </body>
 </html>
@@ -3292,6 +4642,28 @@ async fn icon_png() -> impl IntoResponse {
             (header::CACHE_CONTROL, "public, max-age=3600"),
         ],
         ICON,
+    )
+}
+
+async fn vendor_jsqr_js() -> impl IntoResponse {
+    const JS: &[u8] = include_bytes!("../assets/vendor/jsqr.js");
+    (
+        [
+            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        JS,
+    )
+}
+
+async fn vendor_qrcode_js() -> impl IntoResponse {
+    const JS: &[u8] = include_bytes!("../assets/vendor/qrcode.js");
+    (
+        [
+            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        JS,
     )
 }
 #[cfg(test)]
@@ -4260,5 +5632,122 @@ mod tests {
                 .unwrap()
                 .authenticator_enabled
         );
+    }
+
+    #[tokio::test]
+    async fn test_web_totp_endpoints() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn send_json(
+            addr: std::net::SocketAddr,
+            method: &str,
+            path: &str,
+            body: &str,
+        ) -> (String, String) {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).await.unwrap();
+            let (head, body_out) = resp.split_once("\r\n\r\n").unwrap_or((&resp, ""));
+            (head.to_string(), body_out.to_string())
+        }
+
+        let state = create_test_state();
+        let app = create_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let secret = "JBSWY3DPEHPK3PXP";
+        let (head, body) = send_json(
+            addr,
+            "POST",
+            "/api/totp",
+            &format!(
+                r#"{{"issuer":"Vultr","account_name":"test@example.com","secret":"{secret}"}}"#
+            ),
+        )
+        .await;
+        assert!(head.contains("200 OK"), "unexpected head: {head}");
+        assert!(!body.contains(secret), "secret leaked in POST /api/totp");
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["success"], true);
+        let id = parsed["data"]["id"].as_str().unwrap().to_string();
+        assert_eq!(parsed["data"]["code"].as_str().unwrap().len(), 6);
+
+        let (head, body) = send_json(addr, "GET", "/api/totp", "").await;
+        assert!(head.contains("200 OK"));
+        assert!(!body.contains(secret), "secret leaked in GET /api/totp");
+        let listed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(listed["data"]["accounts"].as_array().unwrap().len(), 1);
+
+        let (head, body) = send_json(addr, "GET", "/api/settings", "").await;
+        assert!(head.contains("200 OK"));
+        assert!(
+            !body.contains(crate::totp::APP_SETTING_TOTP_ACCOUNTS),
+            "totp.accounts leaked in GET /api/settings"
+        );
+        assert!(!body.contains(secret), "secret leaked in GET /api/settings");
+
+        let (head, body) = send_json(addr, "DELETE", &format!("/api/totp/{id}"), "").await;
+        assert!(head.contains("200 OK"));
+        let deleted: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(deleted["data"], true);
+
+        // HOTP create -> increment -> export
+        let hotp_secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        let (head, body) = send_json(
+            addr,
+            "POST",
+            "/api/totp",
+            &format!(
+                r#"{{"otp_type":"hotp","issuer":"GitHub","account_name":"alice","secret":"{hotp_secret}","counter":0}}"#
+            ),
+        )
+        .await;
+        assert!(head.contains("200 OK"));
+        assert!(!body.contains(hotp_secret));
+        let h: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(h["data"]["otp_type"], "hotp");
+        assert_eq!(h["data"]["code"], "755224");
+        let hid = h["data"]["id"].as_str().unwrap().to_string();
+
+        let (head, body) = send_json(addr, "POST", &format!("/api/totp/{hid}/increment"), "{}").await;
+        assert!(head.contains("200 OK"));
+        let inc: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(inc["data"]["counter"], 1);
+        assert_eq!(inc["data"]["code"], "287082");
+
+        let (head, body) = send_json(addr, "GET", &format!("/api/totp/{hid}/export"), "").await;
+        assert!(head.contains("200 OK"));
+        let exp: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(exp["data"]["secret_base32"], hotp_secret);
+        assert!(exp["data"]["otpauth_uri"].as_str().unwrap().contains("counter=1"));
+
+        // Stateless preview endpoint
+        let (head, body) = send_json(
+            addr,
+            "POST",
+            "/api/totp/preview",
+            &format!(r#"{{"secret":"{hotp_secret}","otp_type":"hotp","counter":2}}"#),
+        )
+        .await;
+        assert!(head.contains("200 OK"));
+        let pv: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(pv["data"]["code"], "359152");
+
+        // Vendored offline QR assets
+        let (head, body) = send_json(addr, "GET", "/vendor/jsqr.js", "").await;
+        assert!(head.contains("200 OK") && body.len() > 10000);
+        let (head, body) = send_json(addr, "GET", "/vendor/qrcode.js", "").await;
+        assert!(head.contains("200 OK") && body.len() > 10000);
+
+        server.abort();
     }
 }

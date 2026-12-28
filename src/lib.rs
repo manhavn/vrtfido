@@ -5,6 +5,7 @@ pub mod platform;
 pub mod retention;
 pub mod security;
 pub mod sensor;
+pub mod totp;
 // Linux/Android only: the StatusNotifier item needs D-Bus, and the two udev helpers below
 // configure `/dev/uhid`. The macOS and Windows tray icon is owned by the prompt window.
 #[cfg(feature = "gui")]

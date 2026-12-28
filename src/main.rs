@@ -4,6 +4,7 @@ mod platform;
 mod retention;
 mod security;
 mod sensor;
+mod totp;
 // The kernel virtual device and its StatusNotifier tray item are Linux/Android features;
 // macOS and Windows run a lightweight daemon-side tray in `tray_desktop.rs` and spawn the prompt
 // window (`vrtfido-gui-gpui` / `vrtfido-gui`) strictly on demand when a verification arrives.
