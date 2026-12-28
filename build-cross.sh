@@ -146,6 +146,51 @@ if ! have cargo-zigbuild; then
 else
   echo "[SETUP] [+] Found cargo-zigbuild: $(cargo-zigbuild --version)"
 fi
+
+# Rust 1.100+ emits `-mfix-cortex-a53-843419` when linking AArch64 Linux targets, which `zig cc`
+# rejects as an unknown Clang option (observed on zig 0.13.0 and 0.17.1 with cargo-zigbuild 0.23.4).
+# Place a lightweight shim in target/.zig-shim that strips only that flag for `cc`/`c++` calls and
+# forwards everything else straight to the real `zig` binary.
+prepare_zig_shim() {
+  local real_zig shim_dir shim_path tmp_path
+  real_zig="$(mise which zig 2>/dev/null || command -v zig)"
+  shim_dir="$ROOT/target/.zig-shim"
+  shim_path="$shim_dir/zig"
+  mkdir -p "$shim_dir/cache"
+  if [[ "$real_zig" == "$shim_path" ]]; then
+    echo "error: resolved zig points to the shim itself ($shim_path)." >&2
+    exit 1
+  fi
+  tmp_path="$shim_dir/zig.tmp"
+  cat > "$tmp_path" <<EOF
+#!/usr/bin/env bash
+REAL_ZIG='$real_zig'
+if [[ "\${1:-}" == "cc" || "\${1:-}" == "c++" ]]; then
+  sub="\$1"
+  shift
+  args=("\$sub")
+  for arg in "\$@"; do
+    case "\$arg" in
+      -mfix-cortex-a53-843419|-mno-fix-cortex-a53-843419) continue ;;
+      *) args+=("\$arg") ;;
+    esac
+  done
+  exec "\$REAL_ZIG" "\${args[@]}"
+fi
+exec "\$REAL_ZIG" "\$@"
+EOF
+  chmod +x "$tmp_path"
+  if [[ ! -f "$shim_path" ]] || ! cmp -s "$tmp_path" "$shim_path"; then
+    mv -f "$tmp_path" "$shim_path"
+  else
+    rm -f "$tmp_path"
+  fi
+  export PATH="$shim_dir:$PATH"
+  export CARGO_ZIGBUILD_ZIG_PATH="$shim_path"
+  export CARGO_ZIGBUILD_CACHE_DIR="$shim_dir/cache"
+}
+prepare_zig_shim
+
 # 3. The Windows MSVC targets are compiled with cargo-xwin, which drives clang-cl, lld-link and
 #    llvm-lib from LLVM, and ring assembles its x86_64 backend with nasm. mise carries none of
 #    those four, so they come from the system package manager - apt/dnf/... with sudo on Linux
