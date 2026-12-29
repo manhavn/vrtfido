@@ -1359,7 +1359,26 @@ async fn index_html() -> Html<&'static str> {
         /* ---------- Desktop / mobile split ----------
            Layout is chosen from the viewport width, never from the user agent, so resizing a
            window, rotating a phone or using a tablet all behave consistently. */
-        .totp-list { display: flex; flex-direction: column; gap: 0.75rem; }
+        .totp-grid { margin-bottom: 1.5rem; }
+        .totp-grid > .card,
+        .totp-saved-card { margin-bottom: 0; }
+        .totp-search-row { display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.85rem; flex: 0 0 auto; }
+        .totp-search-row .form-control { flex: 1 1 auto; min-width: 0; }
+        .totp-search-count { font-size: 0.78rem; font-weight: 600; color: var(--text-muted); white-space: nowrap; padding: 0.2rem 0.55rem; border-radius: 9999px; background: var(--bg-secondary); border: 1px solid var(--border); }
+        .totp-list {
+            display: flex;
+            flex-direction: column;
+            gap: 0.75rem;
+            overflow-y: auto;
+            padding: 0.1rem 0.35rem 0.1rem 0;
+            scrollbar-width: thin;
+            scrollbar-color: var(--bg-hover) transparent;
+            overscroll-behavior: contain;
+        }
+        .totp-list::-webkit-scrollbar { width: 6px; }
+        .totp-list::-webkit-scrollbar-track { background: rgba(15, 23, 42, 0.35); border-radius: 9999px; }
+        .totp-list::-webkit-scrollbar-thumb { background: var(--bg-hover); border-radius: 9999px; }
+        .totp-list::-webkit-scrollbar-thumb:hover { background: var(--accent); }
         .totp-item {
             background: var(--bg-secondary);
             border: 1px solid var(--border);
@@ -1368,6 +1387,7 @@ async fn index_html() -> Html<&'static str> {
             display: flex;
             flex-direction: column;
             gap: 0.5rem;
+            flex: 0 0 auto;
         }
         .totp-item-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 0.75rem; }
         .totp-issuer { font-weight: 700; font-size: 0.95rem; color: var(--text-main); }
@@ -1538,10 +1558,27 @@ async fn index_html() -> Html<&'static str> {
 
         @media (min-width: 861px) {
             .mobile-only { display: none !important; }
+            .totp-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+            .totp-saved-col { position: relative; min-height: 0; }
+            .totp-saved-card {
+                position: absolute;
+                inset: 0;
+                display: flex;
+                flex-direction: column;
+                overflow: hidden;
+            }
+            .totp-saved-card .card-header,
+            .totp-saved-card .card-subtitle { flex: 0 0 auto; }
+            .totp-saved-card .totp-list {
+                flex: 1 1 0;
+                min-height: 0;
+            }
         }
 
         @media (max-width: 860px) {
             .desktop-only { display: none !important; }
+            .totp-grid { margin-bottom: 1rem; }
+            .totp-list { max-height: min(55vh, 28rem); }
 
             header { padding: 0.75rem 1rem; }
             .logo { font-size: 1.05rem; }
@@ -1876,18 +1913,27 @@ async fn index_html() -> Html<&'static str> {
 
         <!-- TAB: TOTP / HOTP AUTHENTICATOR & OTP TOOLS -->
         <div id="tab-totp" class="tab-content">
-            <div class="grid-2">
-                <div class="card">
-                    <div class="card-header">
-                        <div class="card-title" data-i18n="totp.title">⏱️ Saved Authenticator Codes (TOTP / HOTP)</div>
-                        <div class="action-bar">
-                            <button class="btn btn-secondary btn-sm" onclick="loadTotpAccounts()" data-i18n="btn.refresh">🔄 Refresh</button>
+            <div class="grid-2 totp-grid">
+                <div class="totp-saved-col">
+                    <div class="card totp-saved-card">
+                        <div class="card-header">
+                            <div class="card-title" data-i18n="totp.title">⏱️ Saved Authenticator Codes (TOTP / HOTP)</div>
+                            <div class="action-bar">
+                                <button class="btn btn-secondary btn-sm" onclick="loadTotpAccounts()" data-i18n="btn.refresh">🔄 Refresh</button>
+                            </div>
                         </div>
+                        <p class="card-subtitle" data-i18n="totp.desc">
+                            RFC 6238 (TOTP) and RFC 4226 (HOTP) accounts stored in your VrtFido database (synced across backends and backups).
+                        </p>
+                        <div class="totp-search-row">
+                            <input type="search" id="totpSearchInput" class="form-control" autocomplete="off"
+                                   placeholder="Search issuer, account, or type (TOTP/HOTP)..."
+                                   data-i18n-placeholder="totp.searchPh"
+                                   oninput="onTotpSearch()">
+                            <span id="totpSearchCount" class="totp-search-count" style="display: none;"></span>
+                        </div>
+                        <div id="totpList" class="totp-list"></div>
                     </div>
-                    <p class="card-subtitle" data-i18n="totp.desc">
-                        RFC 6238 (TOTP) and RFC 4226 (HOTP) accounts stored in your VrtFido database (synced across backends and backups).
-                    </p>
-                    <div id="totpList" class="totp-list"></div>
                 </div>
 
                 <div class="card">
@@ -2508,6 +2554,8 @@ async fn index_html() -> Html<&'static str> {
                 'totp.title': '⏱️ Saved Authenticator Codes (TOTP / HOTP)',
                 'totp.desc': 'RFC 6238 (TOTP) and RFC 4226 (HOTP) accounts stored in your VrtFido database (synced across backends and backups).',
                 'totp.empty': 'No OTP accounts saved yet. Add one on the right.',
+                'totp.searchPh': 'Search issuer, account, or type (TOTP/HOTP)...',
+                'totp.noMatch': 'No authenticator codes match your search.',
                 'totp.addTitle': '➕ Add Account & OTP Tools',
                 'totp.addDesc': 'Paste a Base32 secret, otpauth:// URI, Issuer|Account|KEY text, upload a QR image, or scan with camera.',
                 'totp.reset': '↺ Reset',
@@ -2727,6 +2775,8 @@ async fn index_html() -> Html<&'static str> {
                 'totp.title': '⏱️ Tài khoản đã lưu (TOTP / HOTP)',
                 'totp.desc': 'Tài khoản chuẩn RFC 6238 (TOTP) và RFC 4226 (HOTP) lưu trong cơ sở dữ liệu VrtFido (tự đồng bộ và sao lưu).',
                 'totp.empty': 'Chưa có tài khoản OTP nào. Thêm tài khoản mới ở khung bên phải.',
+                'totp.searchPh': 'Tìm dịch vụ, tài khoản hoặc loại (TOTP/HOTP)...',
+                'totp.noMatch': 'Không có mã xác thực nào khớp với tìm kiếm.',
                 'totp.addTitle': '➕ Thêm tài khoản & Công cụ OTP',
                 'totp.addDesc': 'Dán khoá Base32, URI otpauth://, chuỗi Issuer|Account|KEY, tải ảnh QR hoặc quét bằng camera.',
                 'totp.reset': '↺ Đặt lại',
@@ -4353,18 +4403,49 @@ async fn index_html() -> Html<&'static str> {
         }
 
         // --- SAVED ACCOUNTS LIST (DB-BACKED) ---
-        function renderTotpAccounts() {
+        function onTotpSearch() {
+            renderTotpAccounts(true);
+        }
+
+        function renderTotpAccounts(resetScroll = false) {
             const listEl = document.getElementById('totpList');
             const countEl = document.getElementById('totpCount');
+            const searchInput = document.getElementById('totpSearchInput');
+            const searchCountEl = document.getElementById('totpSearchCount');
             if (countEl) countEl.textContent = String(totpAccountsCache.length);
             if (!listEl) return;
 
-            if (!totpAccountsCache.length) {
-                listEl.innerHTML = `<p class="card-subtitle" style="margin: 0.5rem 0;">${escapeHtml(t('totp.empty'))}</p>`;
+            const q = (searchInput ? searchInput.value : '').trim().toLowerCase();
+            const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
+            const rows = tokens.length
+                ? totpAccountsCache.filter(acc => {
+                    const haystack = [acc.issuer, acc.account_name, acc.otp_type, acc.algorithm]
+                        .map(v => String(v || ''))
+                        .join(' ')
+                        .toLowerCase();
+                    return tokens.every(tok => haystack.includes(tok));
+                })
+                : totpAccountsCache;
+
+            if (searchCountEl) {
+                if (q && totpAccountsCache.length > 0) {
+                    searchCountEl.textContent = `${rows.length}/${totpAccountsCache.length}`;
+                    searchCountEl.style.display = '';
+                } else {
+                    searchCountEl.textContent = '';
+                    searchCountEl.style.display = 'none';
+                }
+            }
+
+            if (!rows.length) {
+                const key = totpAccountsCache.length === 0 ? 'totp.empty' : 'totp.noMatch';
+                listEl.innerHTML = `<p class="card-subtitle" style="margin: 0.5rem 0;">${escapeHtml(t(key))}</p>`;
+                listEl.scrollTop = 0;
                 return;
             }
 
-            listEl.innerHTML = totpAccountsCache.map(acc => {
+            const prevScrollTop = resetScroll ? 0 : listEl.scrollTop;
+            listEl.innerHTML = rows.map(acc => {
                 const isHotp = acc.otp_type === 'hotp';
                 const title = acc.issuer || acc.account_name || 'Account';
                 const subtitle = acc.issuer && acc.account_name ? acc.account_name : '';
@@ -4406,6 +4487,7 @@ async fn index_html() -> Html<&'static str> {
                     </div>
                 `;
             }).join('');
+            listEl.scrollTop = prevScrollTop;
         }
 
         async function loadTotpAccounts() {
@@ -5749,5 +5831,24 @@ mod tests {
         assert!(head.contains("200 OK") && body.len() > 10000);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_web_totp_search_and_scroll_ui() {
+        let html = index_html().await.0;
+        assert!(html.contains("totp-grid"));
+        assert!(html.contains("totp-saved-col"));
+        assert!(html.contains("totp-saved-card"));
+        assert!(html.contains(r#"id="totpSearchInput""#));
+        assert!(html.contains(r#"oninput="onTotpSearch()""#));
+        assert!(html.contains(r#"data-i18n-placeholder="totp.searchPh""#));
+        assert!(html.contains(r#"id="totpSearchCount""#));
+        assert!(html.contains("'totp.searchPh'"));
+        assert!(html.contains("'totp.noMatch'"));
+        assert!(html.contains("function onTotpSearch()"));
+        assert!(html.contains("overflow-y: auto;"));
+        assert!(html.contains(".totp-list::-webkit-scrollbar"));
+        assert!(html.contains("position: absolute;"));
+        assert!(html.contains("inset: 0;"));
     }
 }
