@@ -5,6 +5,7 @@ use ksni::{Tray, TrayMethods};
 
 pub struct VrtfidoTray {
     pub db: Db,
+    pub host: String,
     pub port: u16,
     pub autostart_enabled: bool,
     pub authenticator_enabled: bool,
@@ -13,12 +14,27 @@ pub struct VrtfidoTray {
     pub uhid_enabled: bool,
 }
 
+fn format_dashboard_url(host: &str, port: u16) -> String {
+    let connect_host = match host {
+        "0.0.0.0" | "*" => "127.0.0.1".to_string(),
+        "::" | "[::]" => "[::1]".to_string(),
+        other if other.contains(':') && !other.starts_with('[') => format!("[{other}]"),
+        other => other.to_string(),
+    };
+    format!("http://{connect_host}:{port}")
+}
+
 impl VrtfidoTray {
     pub fn new(db: Db, port: u16, uhid_enabled: bool) -> Self {
+        Self::with_host(db, "127.0.0.1".to_string(), port, uhid_enabled)
+    }
+
+    pub fn with_host(db: Db, host: String, port: u16, uhid_enabled: bool) -> Self {
         let autostart_enabled = autostart::is_autostart_enabled();
         let authenticator_enabled = crate::web::authenticator_enabled(&db);
         Self {
             db,
+            host,
             port,
             autostart_enabled,
             authenticator_enabled,
@@ -27,7 +43,7 @@ impl VrtfidoTray {
     }
 
     pub fn dashboard_url(&self) -> String {
-        format!("http://localhost:{}", self.port)
+        format_dashboard_url(&self.host, self.port)
     }
 
     pub fn open_dashboard(&self) {
@@ -70,7 +86,7 @@ impl Tray for VrtfidoTray {
     fn tool_tip(&self) -> ksni::ToolTip {
         ksni::ToolTip {
             title: "VrtFido - Virtual FIDO2 / WebAuthn".into(),
-            description: format!("Web CMS: http://localhost:{}", self.port),
+            description: format!("Web CMS: {}", self.dashboard_url()),
             ..Default::default()
         }
     }
@@ -185,10 +201,12 @@ fn tray_icon(size: i32, data: &'static [u8]) -> ksni::Icon {
 /// Gracefully handles headless environments where D-Bus or StatusNotifierWatcher is absent.
 pub async fn spawn_tray(
     db: Db,
+    host: String,
     port: u16,
     uhid_enabled: bool,
 ) -> Option<ksni::Handle<VrtfidoTray>> {
-    let tray = VrtfidoTray::new(db, port, uhid_enabled);
+    let tray = VrtfidoTray::with_host(db, host, port, uhid_enabled);
+    let url = tray.dashboard_url();
     println!("[TRAY] Initializing system tray icon (Port: {})...", port);
 
     match tray.assume_sni_available(true).spawn().await {
@@ -199,8 +217,8 @@ pub async fn spawn_tray(
         Err(e) => {
             eprintln!("[TRAY] [!] Warning: Could not register system tray: {}", e);
             eprintln!(
-                "[TRAY] [!] Running without tray icon (Web CMS still accessible at http://localhost:{})",
-                port
+                "[TRAY] [!] Running without tray icon (Web CMS still accessible at {})",
+                url
             );
             None
         }
@@ -245,12 +263,25 @@ mod tests {
     #[test]
     fn test_tray_urls_and_titles() {
         let db = Db::open(":memory:").expect("in-memory db");
-        let tray = VrtfidoTray::new(db, 10209, true);
-        assert_eq!(tray.dashboard_url(), "http://localhost:10209");
+        let tray = VrtfidoTray::new(db.clone(), 10209, true);
+        assert_eq!(tray.dashboard_url(), "http://127.0.0.1:10209");
         assert_eq!(tray.id(), "vrtfido");
         assert_eq!(tray.title(), "VrtFido");
         // A themed icon name would make the panel ignore the logo pixmap.
         assert_eq!(tray.icon_name(), "");
+
+        assert_eq!(
+            VrtfidoTray::with_host(db.clone(), "0.0.0.0".into(), 10209, false).dashboard_url(),
+            "http://127.0.0.1:10209"
+        );
+        assert_eq!(
+            VrtfidoTray::with_host(db.clone(), "192.168.1.5".into(), 8080, false).dashboard_url(),
+            "http://192.168.1.5:8080"
+        );
+        assert_eq!(
+            VrtfidoTray::with_host(db, "::1".into(), 10209, false).dashboard_url(),
+            "http://[::1]:10209"
+        );
     }
 
     #[test]

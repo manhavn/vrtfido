@@ -87,6 +87,8 @@ fn default_resilient_paths(spec: &str, db_type: Option<&str>) -> (String, String
     )
 }
 
+const DEFAULT_BIND_HOST: &str = "127.0.0.1";
+
 /// IPv6 literals need brackets before a port can be appended (`[::]:10209`).
 fn bind_host(host: &str) -> String {
     if host.contains(':') && !host.starts_with('[') {
@@ -96,6 +98,50 @@ fn bind_host(host: &str) -> String {
     }
 }
 
+/// Returns true when the configured bind address listens on all interfaces.
+fn is_wildcard_host(host: &str) -> bool {
+    matches!(host, "0.0.0.0" | "::" | "[::]" | "*")
+}
+
+/// Validates and normalizes an explicit bind host to a concrete IP address string.
+fn validate_bind_host(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "Invalid --host value: host must not be empty (examples: 127.0.0.1, 0.0.0.0, ::, ::1, or a fixed interface IP)"
+                .to_string(),
+        );
+    }
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return Ok(DEFAULT_BIND_HOST.to_string());
+    }
+    let candidate = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    candidate
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.to_string())
+        .map_err(|_| {
+            format!(
+                "Invalid --host value '{trimmed}': expected an IP address (examples: 127.0.0.1, 0.0.0.0, ::, ::1, or a fixed interface IP)"
+            )
+        })
+}
+
+/// Resolves the bind address from CLI flag, then `HOST` env var, defaulting to loopback (`127.0.0.1`).
+fn resolve_bind_host(cli_host: Option<&str>, env_host: Option<&str>) -> Result<String, String> {
+    if let Some(cli) = cli_host {
+        return validate_bind_host(cli);
+    }
+    if let Some(env) = env_host {
+        if !env.trim().is_empty() {
+            return validate_bind_host(env);
+        }
+    }
+    Ok(DEFAULT_BIND_HOST.to_string())
+}
+
 /// Host to print in the dashboard URLs: a wildcard bind is opened as `localhost`, while a
 /// concrete configured address is worth showing exactly as it was set.
 fn display_host(host: &str) -> &str {
@@ -103,6 +149,50 @@ fn display_host(host: &str) -> &str {
         "0.0.0.0" | "::" | "[::]" | "*" => "localhost",
         other => other,
     }
+}
+
+/// Formats a user-facing HTTP URL for the given bind host and port.
+fn format_http_url(host: &str, port: u16) -> String {
+    format!("http://{}:{}", bind_host(display_host(host)), port)
+}
+
+/// Extracts `--host` / `-H` from CLI arguments, failing if the flag is missing its value.
+fn extract_host_flag(args: &[String]) -> Result<Option<String>, String> {
+    for (i, a) in args.iter().enumerate() {
+        if a == "--host" || a == "-H" {
+            return match args.get(i + 1) {
+                Some(val) => Ok(Some(val.clone())),
+                None => Err(
+                    "Missing value for --host (expected an IP address such as 127.0.0.1, 0.0.0.0, or a fixed IP)"
+                        .to_string(),
+                ),
+            };
+        }
+        if let Some(val) = a.strip_prefix("--host=").or_else(|| a.strip_prefix("-H=")) {
+            return Ok(Some(val.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+/// Extracts `--port` / `-p` or `PORT`, defaulting to `10209`.
+fn extract_port(args: &[String]) -> u16 {
+    args.windows(2)
+        .find(|v| v[0] == "--port" || v[0] == "-p")
+        .and_then(|v| v[1].parse::<u16>().ok())
+        .or_else(|| {
+            args.iter().find_map(|a| {
+                a.strip_prefix("--port=")
+                    .or_else(|| a.strip_prefix("-p="))
+                    .and_then(|v| v.parse::<u16>().ok())
+            })
+        })
+        .or_else(|| {
+            std::env::var("PORT")
+                .ok()
+                .and_then(|p| p.parse::<u16>().ok())
+        })
+        .unwrap_or(10209)
 }
 
 /// Host the GUI client connects to. It runs on the same machine, so a wildcard bind is
@@ -330,15 +420,16 @@ fn stop_gui_client(child: &mut std::process::Child) {
 }
 
 /// Toggle/query the already-running local daemon without stopping its services.
-fn authenticator_cli_http(port: u16, enabled: Option<bool>) -> Result<bool, String> {
+fn authenticator_cli_http(host: &str, port: u16, enabled: Option<bool>) -> Result<bool, String> {
     use std::io::{Read, Write};
     use std::net::{TcpStream, ToSocketAddrs};
     use std::time::Duration;
-    let addr = ("127.0.0.1", port)
+    let connect_host = gui_client_host(host);
+    let addr = (connect_host, port)
         .to_socket_addrs()
         .map_err(|e| e.to_string())?
         .next()
-        .ok_or("No loopback address")?;
+        .ok_or_else(|| format!("Cannot resolve address {connect_host}"))?;
     let mut stream =
         TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|e| e.to_string())?;
     stream
@@ -348,7 +439,8 @@ fn authenticator_cli_http(port: u16, enabled: Option<bool>) -> Result<bool, Stri
         .map(|v| format!("{{\"enabled\":{v}}}"))
         .unwrap_or_default();
     let method = if enabled.is_some() { "POST" } else { "GET" };
-    let request = format!("{method} /api/authenticator HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    let host_header = bind_host(connect_host);
+    let request = format!("{method} /api/authenticator HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
     stream
         .write_all(request.as_bytes())
         .map_err(|e| e.to_string())?;
@@ -376,29 +468,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(String::as_str)
         .filter(|v| matches!(*v, "enable" | "disable" | "status"))
     {
-        let port = args
-            .windows(2)
-            .find(|v| v[0] == "--port" || v[0] == "-p")
-            .and_then(|v| v[1].parse::<u16>().ok())
-            .or_else(|| {
-                args.iter().find_map(|a| {
-                    a.strip_prefix("--port=")
-                        .or_else(|| a.strip_prefix("-p="))
-                        .and_then(|v| v.parse::<u16>().ok())
-                })
-            })
-            .or_else(|| {
-                std::env::var("PORT")
-                    .ok()
-                    .and_then(|p| p.parse::<u16>().ok())
-            })
-            .unwrap_or(10209);
+        let host = resolve_bind_host(
+            extract_host_flag(&args)?.as_deref(),
+            std::env::var("HOST").ok().as_deref(),
+        )?;
+        let port = extract_port(&args);
         let requested = match command {
             "enable" => Some(true),
             "disable" => Some(false),
             _ => None,
         };
-        match authenticator_cli_http(port, requested) {
+        match authenticator_cli_http(&host, port, requested) {
             Ok(enabled) => {
                 println!(
                     "VrtFido authenticator: {} (daemon running)",
@@ -406,7 +486,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 return Ok(());
             }
-            Err(e) => return Err(format!("Cannot contact daemon on port {port}: {e}").into()),
+            Err(e) => {
+                return Err(format!(
+                    "Cannot contact daemon on {}:{port}: {e}",
+                    bind_host(gui_client_host(&host))
+                )
+                .into())
+            }
         }
     }
     let show_help = args.iter().any(|a| a == "--help" || a == "-h");
@@ -502,7 +588,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!(
             "[UHID]     Everything else works without the flag: run 'vrtfido --daemon' and manage"
         );
-        eprintln!("[UHID]     passkeys from the Web CMS on http://localhost:10209 or the browser extension.");
+        eprintln!("[UHID]     passkeys from the Web CMS on http://127.0.0.1:10209 or the browser extension.");
         std::process::exit(1);
     }
 
@@ -556,6 +642,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Handle --daemon: Run in background
     if check_daemon {
+        let daemon_host = resolve_bind_host(
+            extract_host_flag(&args)?.as_deref(),
+            std::env::var("HOST").ok().as_deref(),
+        )?;
+        let daemon_port = extract_port(&args);
+
         if let Ok(content) = std::fs::read_to_string(&pid_file) {
             if let Ok(existing_pid) = content.trim().parse::<u32>() {
                 if platform::process_alive(existing_pid) {
@@ -653,7 +745,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("[DAEMON] [+] Started VrtFido daemon successfully!");
         println!("[DAEMON]     - Process (PID): {}", child_pid);
         println!("[DAEMON]     - Log file: {}", log_file_path.display());
-        println!("[DAEMON]     - Web CMS: http://localhost:10209");
+        println!(
+            "[DAEMON]     - Bind address: {}:{}",
+            bind_host(&daemon_host),
+            daemon_port
+        );
+        println!(
+            "[DAEMON]     - Web CMS: {}",
+            format_http_url(&daemon_host, daemon_port)
+        );
         println!("[DAEMON] Use 'vrtfido --quit' to stop the process.\n");
         return Ok(());
     }
@@ -682,7 +782,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("      --no-tray                 Disable the system tray / menu-bar icon");
         println!("      --autostart               Enable start with system (runs daemon at login with current configuration)");
         println!("      --no-autostart            Disable start with system");
-        println!("  -H, --host <HOST>             Bind address for the Web CMS and API (default: 0.0.0.0, every interface)");
+        println!("  -H, --host <HOST>             Bind address for the Web CMS and API (default: 127.0.0.1, loopback only; pass 0.0.0.0 for all interfaces or a fixed IP)");
         println!("  -p, --port <PORT>             Port for the Web CMS and API (default: 10209)");
         println!("  -D, --database, --db <SPEC>   Database path or connection URL (default: authenticator.db)");
         println!("                                Supported:");
@@ -714,7 +814,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("  -h, --help                    Show this help message\n");
         println!("Environment variables:");
         println!("  DATABASE_URL / DB_URL         Connection string or database file path");
-        println!("  HOST / PORT                   Bind address and port for the Web CMS and API");
+        println!("  HOST / PORT                   Bind address (default: 127.0.0.1) and port (default: 10209) for the Web CMS and API");
         println!("  DB_TYPE                       Database type");
         println!("  LIBSQL_AUTH_TOKEN             LibSQL authentication token");
         println!("  SHADOW_DB / QUEUE_DB          Override shadow and queue file paths (flags take precedence)");
@@ -1087,18 +1187,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         uhid::ensure_uhid_permission();
     }
     // 4. Resolve network binding and hand off to the async daemon runtime.
-    // The bind address is the operator's choice: the default exposes the CMS on every
-    // interface, `--host 127.0.0.1` keeps it on loopback. No authentication is imposed
-    // either way, so publishing the service stays a deliberate deployment decision.
-    let port = get_opt("--port", Some("-p"))
-        .or_else(|| std::env::var("PORT").ok())
-        .and_then(|p| p.parse::<u16>().ok())
-        .unwrap_or(10209);
-    let host = get_opt("--host", Some("-H"))
-        .or_else(|| std::env::var("HOST").ok())
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "0.0.0.0".to_string());
+    // Loopback-only by default: the Web CMS/API has no built-in authentication, so binding
+    // to all interfaces (`0.0.0.0` / `::`) or another fixed IP requires an explicit `--host`
+    // flag or `HOST` environment variable.
+    let port = extract_port(&args);
+    let host = resolve_bind_host(
+        extract_host_flag(&args)?.as_deref(),
+        std::env::var("HOST").ok().as_deref(),
+    )?;
 
     let cfg = DaemonConfig {
         db: db.clone(),
@@ -1121,6 +1217,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
+        let tray_host = gui_client_host(&cfg.host).to_string();
         let tray_stop = Arc::new(AtomicBool::new(false));
         let daemon_stop = tray_stop.clone();
         let daemon_shutdown = shutdown.clone();
@@ -1144,7 +1241,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         match startup_rx.recv() {
             Ok(Ok(())) => {
-                tray_desktop::run_macos_tray(db, port, tray_stop, shutdown);
+                tray_desktop::run_macos_tray(db, tray_host, port, tray_stop, shutdown);
             }
             Ok(Err(err)) => {
                 let _ = daemon_thread.join();
@@ -1224,15 +1321,18 @@ async fn run_daemon_async(
             return Err(e.into());
         }
     };
+    let cms_url = format_http_url(&host, port);
+    println!("[CMS] Listening on: {}", addr);
+    if is_wildcard_host(&host) {
+        eprintln!(
+            "[CMS] [!] Warning: listening on all network interfaces ({}); Web CMS/API has no built-in authentication.",
+            addr
+        );
+    }
+    println!("[CMS] Web Management CMS is running at: {}", cms_url);
     println!(
-        "[CMS] Web Management CMS is running at: http://{}:{}",
-        display_host(&host),
-        port
-    );
-    println!(
-        "[CMS] Open browser at http://{}:{} to manage and approve verification requests\n",
-        display_host(&host),
-        port
+        "[CMS] Open browser at {} to manage and approve verification requests\n",
+        cms_url
     );
 
     // Run Web Server in background task
@@ -1264,9 +1364,10 @@ async fn run_daemon_async(
 
     // 8. Start the daemon-side system tray (StatusNotifier on Linux, lightweight Win32 thread on
     // Windows; macOS runs its tray on the OS main thread outside this Tokio task).
+    let tray_host = gui_client_host(&host).to_string();
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let _tray_handle = if !no_tray {
-        tray::spawn_tray(db.clone(), port, uhid_enabled).await
+        tray::spawn_tray(db.clone(), tray_host, port, uhid_enabled).await
     } else {
         println!("[TRAY] System tray disabled (--no-tray)");
         None
@@ -1274,7 +1375,7 @@ async fn run_daemon_async(
 
     #[cfg(target_os = "windows")]
     let _tray_handle = if !no_tray {
-        tray_desktop::spawn_windows_tray(db.clone(), port, shutdown.clone())
+        tray_desktop::spawn_windows_tray(db.clone(), tray_host, port, shutdown.clone())
     } else {
         println!("[TRAY] System tray disabled (--no-tray)");
         None
@@ -1386,6 +1487,101 @@ mod tests {
         assert_eq!(
             gui_client_candidates(Some(std::path::PathBuf::from("/custom/gui")), Some(dir))[0],
             std::path::PathBuf::from("/custom/gui")
+        );
+    }
+
+    #[test]
+    fn resolve_bind_host_defaults_to_loopback_and_accepts_explicit_ips() {
+        assert_eq!(resolve_bind_host(None, None).unwrap(), "127.0.0.1");
+        assert_eq!(resolve_bind_host(None, Some("")).unwrap(), "127.0.0.1");
+        assert_eq!(resolve_bind_host(None, Some("   ")).unwrap(), "127.0.0.1");
+
+        assert_eq!(
+            resolve_bind_host(Some("0.0.0.0"), None).unwrap(),
+            "0.0.0.0"
+        );
+        assert_eq!(resolve_bind_host(Some("::"), None).unwrap(), "::");
+        assert_eq!(resolve_bind_host(Some("[::]"), None).unwrap(), "::");
+        assert_eq!(
+            resolve_bind_host(Some("192.168.1.50"), None).unwrap(),
+            "192.168.1.50"
+        );
+        assert_eq!(
+            resolve_bind_host(Some("10.0.0.5"), None).unwrap(),
+            "10.0.0.5"
+        );
+        assert_eq!(resolve_bind_host(Some("::1"), None).unwrap(), "::1");
+        assert_eq!(resolve_bind_host(Some("[::1]"), None).unwrap(), "::1");
+        assert_eq!(
+            resolve_bind_host(Some("localhost"), None).unwrap(),
+            "127.0.0.1"
+        );
+        assert_eq!(
+            resolve_bind_host(Some("LOCALHOST"), None).unwrap(),
+            "127.0.0.1"
+        );
+        assert_eq!(
+            resolve_bind_host(Some("192.168.1.50"), Some("0.0.0.0")).unwrap(),
+            "192.168.1.50"
+        );
+        assert_eq!(
+            resolve_bind_host(None, Some("0.0.0.0")).unwrap(),
+            "0.0.0.0"
+        );
+
+        assert!(resolve_bind_host(Some(""), Some("0.0.0.0")).is_err());
+        assert!(resolve_bind_host(Some("   "), Some("0.0.0.0")).is_err());
+        assert!(resolve_bind_host(Some("example.com"), None).is_err());
+        assert!(resolve_bind_host(Some("0.0.0.0:10209"), None).is_err());
+    }
+
+    #[test]
+    fn extract_host_flag_supports_forms_and_rejects_missing_value() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(extract_host_flag(&s(&["vrtfido"])).unwrap(), None);
+        assert_eq!(
+            extract_host_flag(&s(&["vrtfido", "--host", "0.0.0.0"])).unwrap(),
+            Some("0.0.0.0".to_string())
+        );
+        assert_eq!(
+            extract_host_flag(&s(&["vrtfido", "-H", "192.168.1.10"])).unwrap(),
+            Some("192.168.1.10".to_string())
+        );
+        assert_eq!(
+            extract_host_flag(&s(&["vrtfido", "--host=0.0.0.0"])).unwrap(),
+            Some("0.0.0.0".to_string())
+        );
+        assert_eq!(
+            extract_host_flag(&s(&["vrtfido", "-H=127.0.0.1"])).unwrap(),
+            Some("127.0.0.1".to_string())
+        );
+        assert!(extract_host_flag(&s(&["vrtfido", "--host"])).is_err());
+        assert!(extract_host_flag(&s(&["vrtfido", "-H"])).is_err());
+    }
+
+    #[tokio::test]
+    async fn tcp_listener_binds_loopback_by_default_and_wildcard_when_requested() {
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let default_host = resolve_bind_host(None, None).unwrap();
+        let default_listener =
+            tokio::net::TcpListener::bind(format!("{}:0", bind_host(&default_host)))
+                .await
+                .unwrap();
+        assert_eq!(
+            default_listener.local_addr().unwrap().ip(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+        drop(default_listener);
+
+        let wildcard_host = resolve_bind_host(Some("0.0.0.0"), None).unwrap();
+        let wildcard_listener =
+            tokio::net::TcpListener::bind(format!("{}:0", bind_host(&wildcard_host)))
+                .await
+                .unwrap();
+        assert_eq!(
+            wildcard_listener.local_addr().unwrap().ip(),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
         );
     }
 }

@@ -33,13 +33,21 @@ impl PromptApi {
         }
     }
 
+    fn url_host(&self) -> String {
+        if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        }
+    }
+
     pub(crate) fn url(&self, path: &str) -> String {
-        format!("http://{}:{}{}", self.host, self.port, path)
+        format!("http://{}:{}{}", self.url_host(), self.port, path)
     }
 
     /// The Web CMS address, used for the tray's "Dashboard" item.
     pub(crate) fn dashboard_url(&self) -> String {
-        format!("http://{}:{}", self.host, self.port)
+        format!("http://{}:{}", self.url_host(), self.port)
     }
 
     /// Startup probe. `/api/health` answers as soon as the daemon's listener is bound - which it

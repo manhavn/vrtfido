@@ -25,6 +25,16 @@ fn argb_to_rgba(argb: &[u8]) -> Vec<u8> {
     rgba
 }
 
+fn format_dashboard_url(host: &str, port: u16) -> String {
+    let connect_host = match host {
+        "0.0.0.0" | "*" => "127.0.0.1".to_string(),
+        "::" | "[::]" => "[::1]".to_string(),
+        other if other.contains(':') && !other.starts_with('[') => format!("[{other}]"),
+        other => other.to_string(),
+    };
+    format!("http://{connect_host}:{port}")
+}
+
 struct DesktopTray {
     _icon: TrayIcon,
     dashboard: MenuId,
@@ -34,6 +44,7 @@ struct DesktopTray {
     autostart_item: CheckMenuItem,
     quit: MenuId,
     db: Db,
+    host: String,
     port: u16,
     shutdown: Arc<tokio::sync::Notify>,
     last_authenticator: bool,
@@ -41,7 +52,7 @@ struct DesktopTray {
 }
 
 impl DesktopTray {
-    fn build(db: Db, port: u16, shutdown: Arc<tokio::sync::Notify>) -> Option<Self> {
+    fn build(db: Db, host: String, port: u16, shutdown: Arc<tokio::sync::Notify>) -> Option<Self> {
         let menu = Menu::new();
         let dashboard = MenuItem::new("Dashboard", true, None);
         let initial_auth = crate::web::authenticator_enabled(&db);
@@ -97,6 +108,7 @@ impl DesktopTray {
             autostart_item,
             quit: quit.id().clone(),
             db,
+            host,
             port,
             shutdown,
             last_authenticator: initial_auth,
@@ -119,7 +131,7 @@ impl DesktopTray {
 
     fn handle_event(&mut self, event: MenuEvent) {
         if event.id == self.dashboard {
-            let url = format!("http://localhost:{}", self.port);
+            let url = format_dashboard_url(&self.host, self.port);
             if let Err(e) = open::that(&url) {
                 eprintln!("[TRAY] Could not open {url} in a browser: {e}");
             }
@@ -176,6 +188,7 @@ impl DesktopTray {
 #[cfg(target_os = "macos")]
 pub fn run_macos_tray(
     db: Db,
+    host: String,
     port: u16,
     stop: Arc<AtomicBool>,
     shutdown: Arc<tokio::sync::Notify>,
@@ -197,7 +210,7 @@ pub fn run_macos_tray(
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     app.finishLaunching();
 
-    let Some(mut tray) = DesktopTray::build(db, port, shutdown) else {
+    let Some(mut tray) = DesktopTray::build(db, host, port, shutdown) else {
         eprintln!("[TRAY] Running without macOS menu-bar icon.");
         while !stop.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_millis(200));
@@ -259,6 +272,7 @@ impl WindowsTrayHandle {
 #[cfg(target_os = "windows")]
 pub fn spawn_windows_tray(
     db: Db,
+    host: String,
     port: u16,
     shutdown: Arc<tokio::sync::Notify>,
 ) -> Option<WindowsTrayHandle> {
@@ -276,7 +290,7 @@ pub fn spawn_windows_tray(
         .name("vrtfido-tray".into())
         .spawn(move || {
             let tid = unsafe { GetCurrentThreadId() };
-            let Some(mut tray) = DesktopTray::build(db, port, shutdown) else {
+            let Some(mut tray) = DesktopTray::build(db, host, port, shutdown) else {
                 let _ = ready_tx.send(Err(()));
                 return;
             };

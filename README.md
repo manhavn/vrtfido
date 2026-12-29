@@ -166,10 +166,11 @@ tail -f /tmp/vrtfido.log
 # Create the virtual FIDO2 device on /dev/uhid (off by default; asks for sudo/pkexec once if the node is not writable):
 ./target/release/vrtfido --uhid
 
-# Bind the dashboard to a specific address/port (defaults: 0.0.0.0:10209, every interface;
+# Bind the dashboard to a specific address/port (defaults: 127.0.0.1:10209, loopback only;
 # the same two values are read from HOST and PORT). The service has no built-in
-# authentication, so who can reach it is decided by the bind address you choose:
-./target/release/vrtfido --host 127.0.0.1 --port 8080
+# authentication, so pass 0.0.0.0 or a fixed interface IP explicitly to expose it:
+./target/release/vrtfido --host 0.0.0.0 --port 8080
+./target/release/vrtfido --host 192.168.1.10 --port 8080
 
 # Use a custom UUIDv4 AAGUID identity instead of the default project AAGUID:
 ./target/release/vrtfido --uhid --aaguid-profile custom:<uuid-v4>
@@ -224,7 +225,7 @@ Each build type drops its previous output and stages the new one in `releases/`,
 
 ### 5. Getting Started
 
-1. Start the daemon with `--uhid` (the virtual device is off by default) and open Web CMS in your browser: **http://localhost:10209**
+1. Start the daemon with `--uhid` (the virtual device is off by default) and open Web CMS in your browser: **http://127.0.0.1:10209**
 2. In another tab, open a test site: **https://webauthn.io/**
 3. Enter any username $\rightarrow$ Click **Register** or **Authenticate**.
 4. The popup window on Web CMS will appear for you to enter your 6-digit PIN or touch the fingerprint sensor.

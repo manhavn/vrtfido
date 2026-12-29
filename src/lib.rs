@@ -33,11 +33,16 @@ use std::sync::atomic::AtomicBool;
 #[cfg(feature = "jni-bridge")]
 use std::sync::Arc;
 
+fn default_bind_host() -> String {
+    "127.0.0.1".to_string()
+}
+
 /// Startup parameters for the embedded server, mirroring the desktop CLI flags.
 #[derive(serde::Deserialize, Debug, Clone)]
 pub struct DaemonOptions {
     /// Database path or URL, same formats as `--database` / `DATABASE_URL`.
     pub database: String,
+    #[serde(default = "default_bind_host")]
     pub host: String,
     pub port: u16,
     /// `--db-type` / `DB_TYPE` override, auto-detected from the spec when absent.
@@ -352,6 +357,15 @@ pub mod jni_bridge {
                 parsed.aaguid_profile.is_none(),
                 "omitted profile defaults to vrtfido"
             );
+        }
+
+        #[test]
+        fn android_options_default_host_to_loopback() {
+            let parsed: DaemonOptions = serde_json::from_str(
+                r#"{"database":"authenticator.db","port":10209,"shadow_db":"a.shadow.db","queue_db":"a.queue.db"}"#,
+            )
+            .expect("options without host must deserialize");
+            assert_eq!(parsed.host, "127.0.0.1");
         }
 
         #[test]
