@@ -1364,6 +1364,7 @@ async fn run_daemon_async(
 
     // 8. Start the daemon-side system tray (StatusNotifier on Linux, lightweight Win32 thread on
     // Windows; macOS runs its tray on the OS main thread outside this Tokio task).
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
     let tray_host = gui_client_host(&host).to_string();
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let _tray_handle = if !no_tray {

@@ -25,6 +25,9 @@ fn format_dashboard_url(host: &str, port: u16) -> String {
 }
 
 impl VrtfidoTray {
+    // Part of the `vrtfido_core::tray` library API and used by unit tests; the daemon binary
+    // constructs the tray with an explicit host via `with_host`.
+    #[allow(dead_code)]
     pub fn new(db: Db, port: u16, uhid_enabled: bool) -> Self {
         Self::with_host(db, "127.0.0.1".to_string(), port, uhid_enabled)
     }
