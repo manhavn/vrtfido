@@ -51,6 +51,29 @@
     <string name="db_type_pick">Chọn DB type</string>
     <string name="auth_token_label">Auth token (LibSQL/Turso, --auth-token)</string>
     <string name="auth_token_hint">bỏ trống nếu không dùng (MongoDB để thông tin đăng nhập trong URL)</string>
+    <string name="api_bearer_token_title">API Bearer Token</string>
+    <string name="api_bearer_token_desc">Bảo vệ các request API bằng header Authorization: Bearer &lt;token&gt;. Token được lưu dạng SHA-256 có salt trong database.</string>
+    <string name="api_bearer_token_hint">Để trống nếu không bật bảo mật Bearer token</string>
+    <string name="api_bearer_token_toggle_show">Hiện API bearer token</string>
+    <string name="api_bearer_token_toggle_hide">Ẩn API bearer token</string>
+    <string name="api_bearer_token_generate">Tạo mới</string>
+    <string name="api_bearer_token_copy">Sao chép</string>
+    <string name="api_bearer_token_save">Lưu Token</string>
+    <string name="api_bearer_token_copied">Đã sao chép API Bearer token</string>
+    <string name="api_bearer_token_invalid">Token không được chứa ký tự điều khiển</string>
+    <string name="api_bearer_token_saved">Đã lưu API Bearer token</string>
+    <string name="api_bearer_token_saved_pending">Đã lưu token — sẽ áp dụng vào database khi bật máy chủ</string>
+    <string name="api_bearer_token_cleared">Đã xoá API Bearer token khỏi database</string>
+    <string name="api_bearer_token_clear_pending">Đã xoá token — sẽ gỡ khỏi database khi bật máy chủ</string>
+    <string name="api_bearer_token_save_failed">Không thể lưu token: %1$s (nếu máy chủ đang dùng token khác, hãy tắt rồi bật lại để đặt lại)</string>
+    <string name="api_bearer_token_reset">Đặt lại mật khẩu (Tạo token ngẫu nhiên mới)</string>
+    <string name="api_bearer_token_reset_dialog_title">Đặt lại API Bearer Token?</string>
+    <string name="api_bearer_token_reset_dialog_message">Thao tác này sẽ tạo một API Bearer token ngẫu nhiên mới và thay thế token cũ trong database. Các phiên Web UI và extension hiện tại sẽ cần nhập lại token mới.</string>
+    <string name="api_bearer_token_reset_confirm">Đặt lại token</string>
+    <string name="api_bearer_token_reset_result_title">API Bearer Token mới</string>
+    <string name="api_bearer_token_reset_result_applied">Token đã được đặt lại và lưu vào database. Hãy sao chép và lưu giữ ngay:</string>
+    <string name="api_bearer_token_reset_result_pending">Đã tạo token mới và sẽ lưu vào database khi bật máy chủ lần tới. Hãy sao chép và lưu giữ ngay:</string>
+    <string name="api_bearer_token_reset_failed">Không thể đặt lại token: %1$s</string>
     <string name="flag_debug">--debug: ghi log gói tin chi tiết</string>
 
     <!-- Cảnh báo bảo mật, có mặt trên mọi giao diện của dự án -->

@@ -52,6 +52,29 @@
     <string name="db_type_pick">Choose DB type</string>
     <string name="auth_token_label">Auth token (LibSQL/Turso, --auth-token)</string>
     <string name="auth_token_hint">leave empty when unused (MongoDB creds live in the URL)</string>
+    <string name="api_bearer_token_title">API Bearer Token</string>
+    <string name="api_bearer_token_desc">Protect HTTP API requests with Authorization: Bearer &lt;token&gt;. Stored as a salted SHA-256 hash in the database.</string>
+    <string name="api_bearer_token_hint">Leave empty to disable API token protection</string>
+    <string name="api_bearer_token_toggle_show">Show API bearer token</string>
+    <string name="api_bearer_token_toggle_hide">Hide API bearer token</string>
+    <string name="api_bearer_token_generate">Generate</string>
+    <string name="api_bearer_token_copy">Copy</string>
+    <string name="api_bearer_token_save">Save Token</string>
+    <string name="api_bearer_token_copied">API Bearer token copied</string>
+    <string name="api_bearer_token_invalid">Token must not contain control characters</string>
+    <string name="api_bearer_token_saved">API Bearer token saved</string>
+    <string name="api_bearer_token_saved_pending">Token saved — will apply to the database on next server start</string>
+    <string name="api_bearer_token_cleared">API Bearer token removed from database</string>
+    <string name="api_bearer_token_clear_pending">Token cleared — will remove from database on next server start</string>
+    <string name="api_bearer_token_save_failed">Could not save token: %1$s (if a different token is set on the server, stop and restart to reset)</string>
+    <string name="api_bearer_token_reset">Reset Password (New Random Token)</string>
+    <string name="api_bearer_token_reset_dialog_title">Reset API Bearer Token?</string>
+    <string name="api_bearer_token_reset_dialog_message">This will generate a new random API Bearer token and immediately replace the old one in the database. Existing Web UI and extension sessions will need the new token.</string>
+    <string name="api_bearer_token_reset_confirm">Reset Token</string>
+    <string name="api_bearer_token_reset_result_title">New API Bearer Token</string>
+    <string name="api_bearer_token_reset_result_applied">The token has been reset and saved to the database. Copy and store it now:</string>
+    <string name="api_bearer_token_reset_result_pending">A new token has been generated and will be saved to the database on the next server start. Copy and store it now:</string>
+    <string name="api_bearer_token_reset_failed">Could not reset token: %1$s</string>
     <string name="flag_debug">--debug: log packet details</string>
 
     <!-- Security warning, carried by every UI of the project (dashboard, extension popup, in-page

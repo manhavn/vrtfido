@@ -24,6 +24,11 @@ data class CandidateAccount(
     val userIdB64Url: String
 )
 
+data class AuthStatus(
+    val tokenRequired: Boolean,
+    val authenticated: Boolean
+)
+
 object VrtfidoClient {
     private fun baseUrl(context: Context) = ServerSettings.load(context).localUrl
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
@@ -32,6 +37,86 @@ object VrtfidoClient {
         .connectTimeout(3, TimeUnit.SECONDS)
         .readTimeout(5, TimeUnit.SECONDS)
         .build()
+
+    private fun Request.Builder.withAuth(context: Context, tokenOverride: String? = null): Request.Builder {
+        val token = (tokenOverride ?: ServerSettings.load(context).apiBearerToken).trim()
+        if (token.isNotEmpty()) {
+            header("Authorization", "Bearer $token")
+        }
+        return this
+    }
+
+    fun getAuthStatus(context: Context, tokenOverride: String? = null): AuthStatus? {
+        val req = Request.Builder()
+            .url("${baseUrl(context)}/api/auth/status")
+            .withAuth(context, tokenOverride)
+            .get()
+            .build()
+        return try {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val body = resp.body?.string() ?: return null
+                val root = JSONObject(body)
+                if (!root.optBoolean("success", false)) return null
+                val data = root.optJSONObject("data") ?: return null
+                AuthStatus(
+                    tokenRequired = data.optBoolean("token_required", false),
+                    authenticated = data.optBoolean("authenticated", false)
+                )
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun setApiBearerToken(context: Context, newToken: String): Result<Unit> {
+        val payload = JSONObject().put("token", newToken.trim())
+        val req = Request.Builder()
+            .url("${baseUrl(context)}/api/security/api-token")
+            .withAuth(context)
+            .post(payload.toString().toRequestBody(JSON_MEDIA))
+            .build()
+        return try {
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return Result.failure(IllegalStateException("HTTP ${resp.code}"))
+                }
+                val root = JSONObject(body)
+                if (root.optBoolean("success", false)) {
+                    Result.success(Unit)
+                } else {
+                    Result.failure(IllegalStateException(root.optString("error", "Failed to save token")))
+                }
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    fun clearApiBearerToken(context: Context): Result<Unit> {
+        val req = Request.Builder()
+            .url("${baseUrl(context)}/api/security/api-token")
+            .withAuth(context)
+            .delete()
+            .build()
+        return try {
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return Result.failure(IllegalStateException("HTTP ${resp.code}"))
+                }
+                val root = JSONObject(body)
+                if (root.optBoolean("success", false)) {
+                    Result.success(Unit)
+                } else {
+                    Result.failure(IllegalStateException(root.optString("error", "Failed to clear token")))
+                }
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
 
     fun isRunning(context: Context): Boolean {
         return try {
@@ -46,7 +131,11 @@ object VrtfidoClient {
 
     /** Queries whether the VrtFido authenticator is enabled, or null if unreachable. */
     fun getAuthenticatorEnabled(context: Context): Boolean? {
-        val req = Request.Builder().url("${baseUrl(context)}/api/authenticator").get().build()
+        val req = Request.Builder()
+            .url("${baseUrl(context)}/api/authenticator")
+            .withAuth(context)
+            .get()
+            .build()
         return try {
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
@@ -66,6 +155,7 @@ object VrtfidoClient {
         val payload = JSONObject().put("enabled", enabled)
         val req = Request.Builder()
             .url("${baseUrl(context)}/api/authenticator")
+            .withAuth(context)
             .post(payload.toString().toRequestBody(JSON_MEDIA))
             .build()
         return try {
@@ -92,6 +182,7 @@ object VrtfidoClient {
 
         val req = Request.Builder()
             .url("${baseUrl(context)}/api/passkey/candidates")
+            .withAuth(context)
             .post(json.toString().toRequestBody(JSON_MEDIA))
             .build()
 
@@ -155,6 +246,7 @@ object VrtfidoClient {
 
         val req = Request.Builder()
             .url("${baseUrl(context)}/api/passkey/create")
+            .withAuth(context)
             .post(root.toString().toRequestBody(JSON_MEDIA))
             .build()
 
@@ -195,6 +287,7 @@ object VrtfidoClient {
 
         val req = Request.Builder()
             .url("${baseUrl(context)}/api/passkey/get")
+            .withAuth(context)
             .post(root.toString().toRequestBody(JSON_MEDIA))
             .build()
 
@@ -217,7 +310,11 @@ object VrtfidoClient {
 
     /** Reads the persisted UI / daemon settings, or null when the daemon is unreachable. */
     fun getSettings(context: Context): JSONObject? {
-        val req = Request.Builder().url("${baseUrl(context)}/api/settings").get().build()
+        val req = Request.Builder()
+            .url("${baseUrl(context)}/api/settings")
+            .withAuth(context)
+            .get()
+            .build()
         return try {
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
@@ -234,6 +331,7 @@ object VrtfidoClient {
     fun updateSettings(context: Context, payload: JSONObject): Boolean {
         val req = Request.Builder()
             .url("${baseUrl(context)}/api/settings")
+            .withAuth(context)
             .post(payload.toString().toRequestBody(JSON_MEDIA))
             .build()
         return try {
@@ -252,7 +350,11 @@ object VrtfidoClient {
      * `--export`, so the file can be moved between Android and Ubuntu in both directions.
      */
     fun exportDatabase(context: Context, target: Uri) {
-        val req = Request.Builder().url("${baseUrl(context)}/api/database/export").get().build()
+        val req = Request.Builder()
+            .url("${baseUrl(context)}/api/database/export")
+            .withAuth(context)
+            .get()
+            .build()
         client.newCall(req).execute().use { resp ->
             val body = resp.body?.string()
             if (!resp.isSuccessful || body.isNullOrEmpty()) {
@@ -278,6 +380,7 @@ object VrtfidoClient {
     fun importDatabase(context: Context, source: Uri): ImportResult {
         val request = Request.Builder()
             .url("${baseUrl(context)}/api/database/import")
+            .withAuth(context)
             .post(UriRequestBody(context, source, JSON_MEDIA))
             .build()
 

@@ -24,6 +24,15 @@ const protoSelect = document.getElementById("protoSelect");
 const hostInput = document.getElementById("hostInput");
 const portInput = document.getElementById("portInput");
 const urlPreview = document.getElementById("urlPreview");
+const apiTokenInput = document.getElementById("apiTokenInput");
+const btnToggleTokenVis = document.getElementById("btnToggleTokenVis");
+const btnGenerateToken = document.getElementById("btnGenerateToken");
+const btnCopyToken = document.getElementById("btnCopyToken");
+const btnApplyServerToken = document.getElementById("btnApplyServerToken");
+const btnClearServerToken = document.getElementById("btnClearServerToken");
+const txtLblApiToken = document.getElementById("txtLblApiToken");
+const txtApplyServerToken = document.getElementById("txtApplyServerToken");
+const txtClearServerToken = document.getElementById("txtClearServerToken");
 const saveBtn = document.getElementById("saveBtn");
 
 const btnOpenWeb = document.getElementById("btnOpenWeb");
@@ -133,7 +142,20 @@ const TRANSLATIONS = {
     authToggleDesc: "Chặn và xử lý yêu cầu Passkey trên trình duyệt",
     authOn: "BẬT",
     authOff: "TẮT",
-    authToggleLabel: "Bật/tắt trình xác thực VrtFido"
+    authToggleLabel: "Bật/tắt trình xác thực VrtFido",
+    lblApiToken: "API Bearer Token",
+    apiTokenPlaceholder: "Tuỳ chọn — bắt buộc khi máy chủ bật token",
+    applyServerToken: "Lưu vào DB máy chủ",
+    clearServerToken: "Xoá token máy chủ",
+    unauthorized: "Sai hoặc thiếu API Bearer Token (HTTP 401)",
+    authRequiredPasskeys: "Nhập đúng API Bearer Token để xem danh sách Passkeys.",
+    tokenEmpty: "Vui lòng nhập hoặc tạo Bearer token trước.",
+    tokenSavedServer: "✓ Đã lưu Bearer token vào DB máy chủ & extension!",
+    tokenSaveFail: "Không thể lưu token lên máy chủ: ",
+    tokenClearedServer: "✓ Đã xoá Bearer token khỏi DB máy chủ!",
+    tokenClearConfirm: "Xoá API Bearer token khỏi cơ sở dữ liệu máy chủ?",
+    tokenClearFail: "Không thể xoá token trên máy chủ: ",
+    tokenCopied: "✓ Đã sao chép token!"
   },
   en: {
     securityWarning: "⚠️ SECURITY WARNING — THIS APP IS FOR SECURITY PROFESSIONALS ONLY AND IS NOT FOR GENERAL USE. Using it or granting it permissions can get every account it stores stolen, permanently and unrecoverably. Delete it now and move to a trusted password manager. We accept no responsibility if your accounts are stolen.",
@@ -196,7 +218,20 @@ const TRANSLATIONS = {
     authToggleDesc: "Intercept browser passkey requests",
     authOn: "ON",
     authOff: "OFF",
-    authToggleLabel: "Toggle VrtFido authenticator"
+    authToggleLabel: "Toggle VrtFido authenticator",
+    lblApiToken: "API Bearer Token",
+    apiTokenPlaceholder: "Optional — required when server token is enabled",
+    applyServerToken: "Save to Server DB",
+    clearServerToken: "Clear Server Token",
+    unauthorized: "Unauthorized — check API Bearer Token (HTTP 401)",
+    authRequiredPasskeys: "Enter a valid API Bearer Token to view passkeys.",
+    tokenEmpty: "Please enter or generate a Bearer token first.",
+    tokenSavedServer: "✓ Saved Bearer token to server DB & extension!",
+    tokenSaveFail: "Failed to save token on server: ",
+    tokenClearedServer: "✓ Cleared Bearer token from server DB!",
+    tokenClearConfirm: "Remove the API Bearer token from the server database?",
+    tokenClearFail: "Failed to clear token on server: ",
+    tokenCopied: "✓ Token copied!"
   }
 };
 
@@ -272,6 +307,10 @@ function applyLanguage(lang) {
   if (btnOpenGitHub) btnOpenGitHub.title = t("helpOpenBtn");
   if (txtAuthToggleTitle) txtAuthToggleTitle.textContent = t("authToggleTitle");
   if (txtAuthToggleDesc) txtAuthToggleDesc.textContent = t("authToggleDesc");
+  if (txtLblApiToken) txtLblApiToken.textContent = t("lblApiToken");
+  if (apiTokenInput) apiTokenInput.placeholder = t("apiTokenPlaceholder");
+  if (txtApplyServerToken) txtApplyServerToken.textContent = t("applyServerToken");
+  if (txtClearServerToken) txtClearServerToken.textContent = t("clearServerToken");
   renderAuthenticatorToggle();
   document.title = "VrtFido Passkey CMS - " + t("tagline");
 }
@@ -306,12 +345,29 @@ function callExtApi(type, options) {
       if (runtime.runtime.lastError) {
         reject(new Error(runtime.runtime.lastError.message));
       } else if (response && response.error) {
-        reject(new Error(response.error));
+        const err = new Error(response.error);
+        if (response.status) err.status = response.status;
+        reject(err);
       } else {
         resolve(response ? response.result : null);
       }
     });
   });
+}
+
+function saveLocalBearerToken(token) {
+  return new Promise((resolve) => {
+    const clean = String(token || "").trim();
+    runtime.storage.local.set({ apiBearerToken: clean }, () => resolve(clean));
+  });
+}
+
+function generateBearerToken() {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  let binary = "";
+  bytes.forEach((b) => { binary += String.fromCharCode(b); });
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
 // Load status from VrtFido daemon
@@ -320,10 +376,29 @@ async function refreshStatus() {
   statusText.textContent = t("checking");
 
   try {
+    const auth = await callExtApi("AUTH_STATUS");
+    if (auth && auth.token_required && !auth.authenticated) {
+      authenticatorToggle.disabled = true;
+      if (btnClearServerToken) btnClearServerToken.style.display = "none";
+      statusBadge.className = "status-badge status-offline";
+      statusDot.classList.remove("pulsing");
+      statusText.textContent = t("unauthorized");
+      valCredsCount.textContent = "--";
+      valVersion.textContent = "--";
+      valSensorStatus.textContent = "--";
+      allCredentials = [];
+      setEmptyState(passkeysList, t("authRequiredPasskeys"));
+      passkeyBadgeCount.textContent = "0";
+      return false;
+    }
+
     const status = await callExtApi("STATUS");
     authenticatorEnabled = status.authenticator_enabled !== false;
     renderAuthenticatorToggle();
     authenticatorToggle.disabled = false;
+    if (btnClearServerToken) {
+      btnClearServerToken.style.display = status.api_token_configured ? "inline-flex" : "none";
+    }
     statusBadge.className = "status-badge status-online";
     statusDot.classList.remove("pulsing");
     statusText.textContent = t("online", computeBaseUrl());
@@ -333,14 +408,19 @@ async function refreshStatus() {
 
     const hasSensor = status && (status.usb_sensor_connected || status.uhid_connected);
     valSensorStatus.textContent = hasSensor ? t("sensorOk") : t("sensorNone");
+    return true;
   } catch (err) {
     authenticatorToggle.disabled = true;
+    if (btnClearServerToken) btnClearServerToken.style.display = "none";
     statusBadge.className = "status-badge status-offline";
     statusDot.classList.remove("pulsing");
-    statusText.textContent = t("offline");
+    statusText.textContent = (err && (err.status === 401 || String(err.message).includes("401")))
+      ? t("unauthorized")
+      : t("offline");
     valCredsCount.textContent = "--";
     valVersion.textContent = "--";
     valSensorStatus.textContent = "--";
+    return false;
   }
 }
 
@@ -410,7 +490,8 @@ async function loadPasskeys() {
     filterPasskeys();
   } catch (err) {
     allCredentials = [];
-    setEmptyState(passkeysList, t("empty"));
+    const is401 = err && (err.status === 401 || String(err.message).includes("401"));
+    setEmptyState(passkeysList, is401 ? t("authRequiredPasskeys") : t("empty"));
     passkeyBadgeCount.textContent = "0";
   }
 }
@@ -467,8 +548,13 @@ runtime.storage.sync.get(["protocol", "host", "port", "apiBaseUrl", "requireAppr
 
 
   updateUrlPreview();
-  refreshStatus();
-  loadPasskeys();
+  runtime.storage.local.get(["apiBearerToken"], async (localData) => {
+    if (apiTokenInput && localData && localData.apiBearerToken) {
+      apiTokenInput.value = localData.apiBearerToken;
+    }
+    const ok = await refreshStatus();
+    if (ok) loadPasskeys();
+  });
 });
 
 // Event listeners
@@ -502,11 +588,75 @@ btnRefreshStatus.addEventListener("click", () => {
 
 searchPasskeys.addEventListener("input", filterPasskeys);
 
+btnToggleTokenVis.addEventListener("click", () => {
+  const show = apiTokenInput.type === "password";
+  apiTokenInput.type = show ? "text" : "password";
+  btnToggleTokenVis.textContent = show ? "🙈" : "👁️";
+});
+
+btnGenerateToken.addEventListener("click", () => {
+  apiTokenInput.value = generateBearerToken();
+  apiTokenInput.type = "text";
+  btnToggleTokenVis.textContent = "🙈";
+});
+
+btnCopyToken.addEventListener("click", async () => {
+  const val = apiTokenInput.value.trim();
+  if (!val) return;
+  try {
+    await navigator.clipboard.writeText(val);
+    showToast(t("tokenCopied"));
+  } catch (_) {
+    prompt(t("lblApiToken"), val);
+  }
+});
+
+btnApplyServerToken.addEventListener("click", async () => {
+  const token = apiTokenInput.value.trim();
+  if (!token) {
+    alert(t("tokenEmpty"));
+    apiTokenInput.focus();
+    return;
+  }
+  btnApplyServerToken.disabled = true;
+  try {
+    await callExtApi("API_TOKEN_SET", { token });
+    await saveLocalBearerToken(token);
+    showToast(t("tokenSavedServer"));
+    apiTokenInput.type = "password";
+    btnToggleTokenVis.textContent = "👁️";
+    const ok = await refreshStatus();
+    if (ok) loadPasskeys();
+  } catch (err) {
+    alert(t("tokenSaveFail") + err.message);
+  } finally {
+    btnApplyServerToken.disabled = false;
+  }
+});
+
+btnClearServerToken.addEventListener("click", async () => {
+  if (!confirm(t("tokenClearConfirm"))) return;
+  btnClearServerToken.disabled = true;
+  try {
+    await callExtApi("API_TOKEN_CLEAR");
+    await saveLocalBearerToken("");
+    apiTokenInput.value = "";
+    showToast(t("tokenClearedServer"));
+    const ok = await refreshStatus();
+    if (ok) loadPasskeys();
+  } catch (err) {
+    alert(t("tokenClearFail") + err.message);
+  } finally {
+    btnClearServerToken.disabled = false;
+  }
+});
+
 // Save settings button
 saveBtn.addEventListener("click", () => {
   const proto = protoSelect.value;
   const host = hostInput.value.trim().replace(/^https?:\/\//, "").replace(/\/+$/, "");
   const port = parseInt(portInput.value.trim(), 10);
+  const bearerToken = apiTokenInput ? apiTokenInput.value.trim() : "";
 
   if (!host) {
     alert(t("invalidHost"));
@@ -532,12 +682,13 @@ saveBtn.addEventListener("click", () => {
       apiBaseUrl,
       language: currentLang
     },
-    () => {
+    async () => {
+      await saveLocalBearerToken(bearerToken);
       txtSaveBtn.textContent = t("savedBtn");
       showToast(t("saved"));
       updateUrlPreview();
-      refreshStatus();
-      loadPasskeys();
+      const ok = await refreshStatus();
+      if (ok) loadPasskeys();
       setTimeout(() => {
         txtSaveBtn.textContent = t("saveBtn");
         saveBtn.disabled = false;

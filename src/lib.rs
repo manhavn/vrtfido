@@ -67,6 +67,9 @@ pub struct DaemonOptions {
     /// Legacy Android native selection, consulted only when the database has no aaguid.active.
     #[serde(default)]
     pub aaguid_profile_fallback: Option<String>,
+    /// Optional API Bearer token to apply to the database (`Some("")` clears it; `None` preserves existing).
+    #[serde(default)]
+    pub api_bearer_token: Option<String>,
 }
 
 /// Builds the embedded server's router from CLI-equivalent options. Only the JNI bridge starts a
@@ -96,6 +99,13 @@ fn server_router(options: &DaemonOptions) -> Result<(axum::Router, Db), db::DbEr
         .as_deref()
         .and_then(passkey::AaguidProfile::parse);
     configure_android_aaguid_profile(&db, explicit_profile, fallback_profile)?;
+    if let Some(raw_token) = options.api_bearer_token.as_deref() {
+        if raw_token.trim().is_empty() {
+            security::clear_api_bearer_token(&db).map_err(db::DbError::Config)?;
+        } else {
+            security::set_api_bearer_token(&db, raw_token).map_err(db::DbError::Config)?;
+        }
+    }
     let sensor = sensor::UsbSensor::new();
     let security = SecurityEngine::new(db.clone(), sensor, options.unlimited_fingerprints);
     Ok((
@@ -106,6 +116,7 @@ fn server_router(options: &DaemonOptions) -> Result<(axum::Router, Db), db::DbEr
             uhid_connected: Arc::new(AtomicBool::new(false)),
             unlimited_fps: options.unlimited_fingerprints,
             port: options.port,
+            internal_api_token: None,
         }),
         db,
     ))
@@ -169,6 +180,7 @@ pub mod jni_bridge {
     struct Daemon {
         stop: oneshot::Sender<()>,
         thread: std::thread::JoinHandle<()>,
+        db: Db,
     }
 
     static DAEMON: LazyLock<Mutex<Option<Daemon>>> = LazyLock::new(|| Mutex::new(None));
@@ -227,8 +239,9 @@ pub mod jni_bridge {
                             // Retention belongs to the running service, not to the process: the
                             // first sweep lands 30 seconds after the app's switch went ON, then
                             // once a day, and stopping the service stops the sweeps with it.
+                            let db_handle = db.clone();
                             let _retention = retention::LogRetention::start(db);
-                            let _ = ready_tx.send(Ok(()));
+                            let _ = ready_tx.send(Ok(db_handle));
                             tokio::select! {
                                 result = axum::serve(listener, router) => {
                                     if let Err(err) = result {
@@ -254,10 +267,11 @@ pub mod jni_bridge {
             }
         });
         match ready_rx.recv_timeout(Duration::from_secs(10)) {
-            Ok(Ok(())) => {
+            Ok(Ok(db)) => {
                 *current = Some(Daemon {
                     stop: stop_tx,
                     thread,
+                    db,
                 });
                 Ok(())
             }
@@ -266,10 +280,21 @@ pub mod jni_bridge {
                 Err(match other {
                     Ok(Err(err)) => err,
                     Err(err) => format!("Server startup failed: {err}"),
-                    Ok(Ok(())) => unreachable!(),
+                    Ok(Ok(_)) => unreachable!(),
                 })
             }
         }
+    }
+
+    fn reset_api_token() -> Result<String, String> {
+        let current = DAEMON.lock();
+        let Some(daemon) = current.as_ref() else {
+            return Err("VrtFido daemon is not running".into());
+        };
+        if daemon.thread.is_finished() {
+            return Err("VrtFido daemon is not running".into());
+        }
+        security::reset_api_bearer_token(&daemon.db)
     }
 
     fn stop() {
@@ -325,10 +350,25 @@ pub mod jni_bridge {
         }
     }
 
+    #[no_mangle]
+    pub extern "C" fn Java_com_vrtfido_VrtfidoService_resetApiBearerTokenNative(
+        env: JNIEnv,
+        _class: JClass,
+    ) -> jstring {
+        let payload = match reset_api_token() {
+            Ok(token) => serde_json::json!({ "token": token }).to_string(),
+            Err(err) => serde_json::json!({ "error": err }).to_string(),
+        };
+        env.new_string(payload)
+            .map_or(std::ptr::null_mut(), |s| s.into_raw())
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
         use std::io::{Read, Write};
+
+        static TEST_DAEMON_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
         fn options(database: &str, host: &str, port: u16) -> DaemonOptions {
             DaemonOptions {
@@ -343,6 +383,7 @@ pub mod jni_bridge {
                 unlimited_fingerprints: false,
                 aaguid_profile: None,
                 aaguid_profile_fallback: None,
+                api_bearer_token: None,
             }
         }
 
@@ -366,6 +407,99 @@ pub mod jni_bridge {
             )
             .expect("options without host must deserialize");
             assert_eq!(parsed.host, "127.0.0.1");
+            assert!(parsed.api_bearer_token.is_none());
+        }
+
+        #[test]
+        fn android_options_apply_clear_and_preserve_api_bearer_token() {
+            let base = std::env::temp_dir()
+                .join(format!("vrtfido-tok-{}.db", std::process::id()));
+            let db_path = base.to_string_lossy().to_string();
+            let mut opts = options(&db_path, "127.0.0.1", 10209);
+            opts.api_bearer_token = Some("android-secret-1".to_string());
+            let (_, db) = server_router(&opts).unwrap();
+            assert!(security::is_api_bearer_token_configured(&db).unwrap());
+            assert_eq!(
+                security::check_api_bearer_token(&db, Some("android-secret-1"), None).unwrap(),
+                security::ApiAuthCheck::Valid
+            );
+            drop(db);
+
+            // None preserves existing DB token.
+            opts.api_bearer_token = None;
+            let (_, db) = server_router(&opts).unwrap();
+            assert!(security::is_api_bearer_token_configured(&db).unwrap());
+            drop(db);
+
+            // Some("") clears DB token.
+            opts.api_bearer_token = Some("".to_string());
+            let (_, db) = server_router(&opts).unwrap();
+            assert!(!security::is_api_bearer_token_configured(&db).unwrap());
+            drop(db);
+
+            for file in [db_path, opts.shadow_db, opts.queue_db] {
+                let _ = std::fs::remove_file(&file);
+                let _ = std::fs::remove_file(format!("{file}-wal"));
+                let _ = std::fs::remove_file(format!("{file}-shm"));
+            }
+        }
+
+        #[test]
+        fn android_running_daemon_can_reset_api_bearer_token_directly() {
+            let _guard = TEST_DAEMON_LOCK.lock();
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = probe.local_addr().unwrap().port();
+            drop(probe);
+            let base = std::env::temp_dir()
+                .join(format!("vrtfido-reset-{}-{port}.db", std::process::id()));
+            let db_path = base.to_string_lossy().to_string();
+            let mut opts = options(&db_path, "127.0.0.1", port);
+            opts.api_bearer_token = Some("old-secret-token".to_string());
+            let shadow = opts.shadow_db.clone();
+            let queue = opts.queue_db.clone();
+
+            let request_status = |token: &str| {
+                let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let req = format!(
+                    "GET /api/status HTTP/1.0\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
+                );
+                stream.write_all(req.as_bytes()).unwrap();
+                let mut resp = String::new();
+                stream.read_to_string(&mut resp).unwrap();
+                resp
+            };
+
+            start(opts).unwrap();
+            let old_resp = request_status("old-secret-token");
+            assert!(
+                old_resp.starts_with("HTTP/1.0 200") || old_resp.starts_with("HTTP/1.1 200"),
+                "{old_resp}"
+            );
+
+            let new_token = reset_api_token().unwrap();
+            assert!(!new_token.is_empty());
+            assert_ne!(new_token, "old-secret-token");
+
+            let old_after = request_status("old-secret-token");
+            assert!(
+                old_after.starts_with("HTTP/1.0 401") || old_after.starts_with("HTTP/1.1 401"),
+                "{old_after}"
+            );
+            let new_after = request_status(&new_token);
+            assert!(
+                new_after.starts_with("HTTP/1.0 200") || new_after.starts_with("HTTP/1.1 200"),
+                "{new_after}"
+            );
+
+            stop();
+            for file in [db_path, shadow, queue] {
+                let _ = std::fs::remove_file(&file);
+                let _ = std::fs::remove_file(format!("{file}-wal"));
+                let _ = std::fs::remove_file(format!("{file}-shm"));
+            }
         }
 
         #[test]
@@ -429,6 +563,7 @@ pub mod jni_bridge {
 
         #[test]
         fn serves_status_then_releases_port() {
+            let _guard = TEST_DAEMON_LOCK.lock();
             assert!(!is_running());
             let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let port = probe.local_addr().unwrap().port();

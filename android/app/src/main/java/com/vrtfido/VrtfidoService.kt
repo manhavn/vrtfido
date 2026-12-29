@@ -62,6 +62,28 @@ class VrtfidoService : Service() {
         private external fun stopVrtfidoDaemon()
         @JvmStatic
         private external fun isDaemonRunning(): Boolean
+        @JvmStatic
+        private external fun resetApiBearerTokenNative(): String?
+
+        fun resetApiBearerTokenInRunningDaemon(): Result<String> {
+            if (loadError != null) return Result.failure(IllegalStateException("Native library: $loadError"))
+            if (!isRunning) return Result.failure(IllegalStateException("Daemon is not running"))
+            return try {
+                val raw = resetApiBearerTokenNative()
+                    ?: return Result.failure(IllegalStateException("Empty native response"))
+                val json = JSONObject(raw)
+                val token = json.optString("token", "")
+                if (token.isNotEmpty()) {
+                    Result.success(token)
+                } else {
+                    Result.failure(IllegalStateException(json.optString("error", "Reset failed")))
+                }
+            } catch (e: UnsatisfiedLinkError) {
+                Result.failure(e)
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
     }
 
     override fun onCreate() {
@@ -131,7 +153,8 @@ class VrtfidoService : Service() {
                     // consumed the one-time picker override; a later crash must not replay it
                     // over an AAGUID selected in Web CMS during that session.
                     val pendingAaguidProfile = ServerSettings.pendingAaguidProfile(this@VrtfidoService)
-                    val options = daemonOptionsJson(binding, pendingAaguidProfile)
+                    val pendingApiToken = ServerSettings.pendingApiBearerToken(this@VrtfidoService)
+                    val options = daemonOptionsJson(binding, pendingAaguidProfile, pendingApiToken)
                     val error = startVrtfidoDaemon(options)
                     // JNI startup can block while the Service is being stopped. If that
                     // happened, close the newly created native daemon instead of leaking it.
@@ -148,6 +171,9 @@ class VrtfidoService : Service() {
                     // Do not send it again on the next boot: Web CMS may have switched profiles.
                     if (pendingAaguidProfile != null) {
                         ServerSettings.markAaguidProfileApplied(this@VrtfidoService, pendingAaguidProfile)
+                    }
+                    if (pendingApiToken != null) {
+                        ServerSettings.markApiBearerTokenApplied(this@VrtfidoService, pendingApiToken)
                     }
 
                     isRunning = true
@@ -195,7 +221,11 @@ class VrtfidoService : Service() {
      * sqlite:/libsql: spec is supplied. Sidecars stay private if a user chooses an external
      * absolute primary path; they are never placed in public storage by default.
      */
-    private fun daemonOptionsJson(binding: ServerBinding, pendingAaguidProfile: String?): String {
+    private fun daemonOptionsJson(
+        binding: ServerBinding,
+        pendingAaguidProfile: String?,
+        pendingApiToken: String?
+    ): String {
         val spec = binding.database.trim()
         val localPrefix = when {
             spec.startsWith("sqlite:") -> "sqlite:"
@@ -253,6 +283,7 @@ class VrtfidoService : Service() {
             put("queue_db", queueDb)
             if (binding.dbType.isNotBlank()) put("db_type", binding.dbType.trim())
             if (binding.authToken.isNotBlank()) put("auth_token", binding.authToken.trim())
+            if (pendingApiToken != null) put("api_bearer_token", pendingApiToken)
             // Omitting the override lets Rust restore the last Web CMS selection from DB.
             // Only a fresh native picker choice should supersede that selection once.
             if (pendingAaguidProfile != null) put("aaguid_profile", pendingAaguidProfile)

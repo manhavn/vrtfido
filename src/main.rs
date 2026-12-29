@@ -230,7 +230,11 @@ fn gui_client_candidates(
 /// The window is a separate process so the daemon links no windowing stack and incurs zero GPU/GUI
 /// overhead while idle. If the prompt already settled before the client finished probing (exit
 /// status 0), returns `None` without trying the fallback.
-fn spawn_gui_client_on_demand(host: &str, port: u16) -> Option<std::process::Child> {
+fn spawn_gui_client_on_demand(
+    host: &str,
+    port: u16,
+    internal_api_token: &str,
+) -> Option<std::process::Child> {
     let env_override = std::env::var("VRTFIDO_GUI_BIN")
         .ok()
         .map(std::path::PathBuf::from);
@@ -247,6 +251,7 @@ fn spawn_gui_client_on_demand(host: &str, port: u16) -> Option<std::process::Chi
             .arg(port.to_string())
             .arg("--no-tray")
             .arg("--once")
+            .env("VRTFIDO_API_TOKEN", internal_api_token)
             .stdin(std::process::Stdio::null());
         #[cfg(windows)]
         {
@@ -311,6 +316,7 @@ fn spawn_prompt_gui_watcher(
     security: SecurityEngine,
     gui_host: String,
     port: u16,
+    internal_api_token: String,
     active_gui: Arc<parking_lot::Mutex<Option<std::process::Child>>>,
 ) {
     tokio::spawn(async move {
@@ -337,8 +343,9 @@ fn spawn_prompt_gui_watcher(
                 if let Some(pending) = security.get_pending_prompt() {
                     if handled_headless_req != Some(pending.request_id) {
                         let host_clone = gui_host.clone();
+                        let token_clone = internal_api_token.clone();
                         let spawned = tokio::task::spawn_blocking(move || {
-                            spawn_gui_client_on_demand(&host_clone, port)
+                            spawn_gui_client_on_demand(&host_clone, port, &token_clone)
                         })
                         .await
                         .ok()
@@ -419,8 +426,26 @@ fn stop_gui_client(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+fn extract_cli_value(args: &[String], name: &str) -> Option<String> {
+    let prefix = format!("{name}=");
+    for (i, a) in args.iter().enumerate() {
+        if a == name {
+            return args.get(i + 1).cloned();
+        }
+        if let Some(val) = a.strip_prefix(&prefix) {
+            return Some(val.to_string());
+        }
+    }
+    None
+}
+
 /// Toggle/query the already-running local daemon without stopping its services.
-fn authenticator_cli_http(host: &str, port: u16, enabled: Option<bool>) -> Result<bool, String> {
+fn authenticator_cli_http(
+    host: &str,
+    port: u16,
+    enabled: Option<bool>,
+    api_token: Option<&str>,
+) -> Result<bool, String> {
     use std::io::{Read, Write};
     use std::net::{TcpStream, ToSocketAddrs};
     use std::time::Duration;
@@ -440,7 +465,12 @@ fn authenticator_cli_http(host: &str, port: u16, enabled: Option<bool>) -> Resul
         .unwrap_or_default();
     let method = if enabled.is_some() { "POST" } else { "GET" };
     let host_header = bind_host(connect_host);
-    let request = format!("{method} /api/authenticator HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    let auth_header = api_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    let request = format!("{method} /api/authenticator HTTP/1.1\r\nHost: {host_header}\r\n{auth_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
     stream
         .write_all(request.as_bytes())
         .map_err(|e| e.to_string())?;
@@ -473,12 +503,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::env::var("HOST").ok().as_deref(),
         )?;
         let port = extract_port(&args);
+        let api_token =
+            extract_cli_value(&args, "--api-token").or_else(|| std::env::var("VRTFIDO_API_TOKEN").ok());
         let requested = match command {
             "enable" => Some(true),
             "disable" => Some(false),
             _ => None,
         };
-        match authenticator_cli_http(&host, port, requested) {
+        match authenticator_cli_http(&host, port, requested, api_token.as_deref()) {
             Ok(enabled) => {
                 println!(
                     "VrtFido authenticator: {} (daemon running)",
@@ -800,6 +832,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("                                  - MongoDB:    mongodb://user:pass@host:port/dbname (or mongodb+srv://...)");
         println!("      --db-type <TYPE>          Specify DB type (sqlite, postgres, libsql, mysql, mariadb, mongodb)");
         println!("      --auth-token <TOKEN>      Authentication token (used by LibSQL / Turso; embed MongoDB creds in the URL)");
+        println!("      --api-token <TOKEN>       Set API Bearer token in DB and protect HTTP API requests");
+        println!("      --set-api-token <TOKEN>   Update API Bearer token in DB and exit");
+        println!("      --reset-password, --reset-api-token");
+        println!("                                Generate a new random API Bearer token, save to DB, and exit");
+        println!("      --clear-api-token         Remove API Bearer token from DB and exit");
         println!("      --shadow-db <FILE>        Override SQLite read fallback (default: <runtime dir>/...)");
         println!("      --queue-db <FILE>         Override separate pending-write queue (default: <runtime dir>/...)");
         println!("      --export <FILE.json>      Export 100% database data to JSON file and exit");
@@ -817,6 +854,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("  HOST / PORT                   Bind address (default: 127.0.0.1) and port (default: 10209) for the Web CMS and API");
         println!("  DB_TYPE                       Database type");
         println!("  LIBSQL_AUTH_TOKEN             LibSQL authentication token");
+        println!("  VRTFIDO_API_TOKEN             API Bearer token (sets DB token on daemon start, or authenticates CLI commands)");
         println!("  SHADOW_DB / QUEUE_DB          Override shadow and queue file paths (flags take precedence)");
         println!("Offline startup uses the local shadow; writes queue in order until the primary reconnects.");
         println!(
@@ -908,6 +946,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let export_file = get_opt("--export", None);
     let import_file = get_opt("--import", None);
+    let set_api_token_opt = get_opt("--set-api-token", None);
+    let clear_api_token = args.iter().any(|a| a == "--clear-api-token");
+    let reset_api_token = args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--reset-password" | "--reset-api-token" | "reset-password" | "reset-api-token"
+        )
+    });
+    let startup_api_token = get_opt("--api-token", None)
+        .or_else(|| std::env::var("VRTFIDO_API_TOKEN").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     // Do not print URL query strings or URI paths: some providers embed connection tokens in
     // either location, not only in the username/password pair of the authority component.
@@ -955,8 +1005,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // One-off migration/maintenance must operate directly on the primary, never on stale data
     // or on a pending queue. Normal serving is resilient even if the primary is offline.
     println!("[DB] Connecting to database: {}", mask_db_url(&db_spec));
-    let direct_operation =
-        check_clean_logs.is_some() || export_file.is_some() || import_file.is_some();
+    let direct_operation = check_clean_logs.is_some()
+        || export_file.is_some()
+        || import_file.is_some()
+        || set_api_token_opt.is_some()
+        || clear_api_token
+        || reset_api_token;
     let continue_after_import = import_file.is_some();
     if uses_default_sidecars && (!direct_operation || (continue_after_import && !exit_after_import))
     {
@@ -1008,7 +1062,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             active_profile.name()
         ),
     }
-    if check_clean_logs.is_none() && export_file.is_none() {
+    if check_clean_logs.is_none() && export_file.is_none() && !reset_api_token {
         db.log_debug(
             "INFO",
             "SYSTEM",
@@ -1017,6 +1071,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 db.backend_name()
             ),
         );
+    }
+
+    // One-off API Bearer token management commands
+    if reset_api_token {
+        let new_token = security::reset_api_bearer_token(&db)
+            .map_err(|e| format!("[SECURITY] Failed to reset API Bearer token: {e}"))?;
+        println!("[SECURITY] [+] API Bearer token reset successfully!");
+        println!("[SECURITY]     New Bearer Token: {new_token}");
+        println!("[SECURITY]     Save this token now (only its hash is stored in the database).");
+        return Ok(());
+    }
+    if clear_api_token {
+        security::clear_api_bearer_token(&db)
+            .map_err(|e| format!("[SECURITY] Failed to clear API Bearer token: {e}"))?;
+        println!("[SECURITY] [+] API Bearer token removed from database.");
+        return Ok(());
+    }
+    if let Some(ref token_value) = set_api_token_opt {
+        security::set_api_bearer_token(&db, token_value)
+            .map_err(|e| format!("[SECURITY] Failed to set API Bearer token: {e}"))?;
+        println!("[SECURITY] [+] API Bearer token updated in database.");
+        return Ok(());
+    }
+
+    // Apply --api-token / VRTFIDO_API_TOKEN on normal daemon startup
+    if let Some(ref token_value) = startup_api_token {
+        security::set_api_bearer_token(&db, token_value)
+            .map_err(|e| format!("[SECURITY] Failed to configure API Bearer token: {e}"))?;
+        println!("[SECURITY] [+] API Bearer token configured in database.");
     }
 
     // Handle Clean Logs if requested
@@ -1295,6 +1378,7 @@ async fn run_daemon_async(
     let security = SecurityEngine::new(db.clone(), sensor.clone(), unlimited_fps);
     let debug_mode_arc = Arc::new(AtomicBool::new(debug_mode));
     let uhid_connected = Arc::new(AtomicBool::new(false));
+    let internal_api_token = security::generate_random_token_hex(32);
     let app_state = AppState {
         db: db.clone(),
         security: security.clone(),
@@ -1302,6 +1386,7 @@ async fn run_daemon_async(
         uhid_connected: uhid_connected.clone(),
         unlimited_fps,
         port,
+        internal_api_token: Some(internal_api_token.clone()),
     };
 
     // Keep the log tables bounded: entries older than seven days are removed 30 seconds after
@@ -1322,10 +1407,13 @@ async fn run_daemon_async(
         }
     };
     let cms_url = format_http_url(&host, port);
+    let api_token_enabled = security::is_api_bearer_token_configured(&db).unwrap_or(false);
     println!("[CMS] Listening on: {}", addr);
-    if is_wildcard_host(&host) {
+    if api_token_enabled {
+        println!("[CMS] API Bearer token authentication: ENABLED");
+    } else if is_wildcard_host(&host) {
         eprintln!(
-            "[CMS] [!] Warning: listening on all network interfaces ({}); Web CMS/API has no built-in authentication.",
+            "[CMS] [!] Warning: listening on all network interfaces ({}) with NO API Bearer token configured.",
             addr
         );
     }
@@ -1359,6 +1447,7 @@ async fn run_daemon_async(
         security.clone(),
         gui_client_host(&host).to_string(),
         port,
+        internal_api_token,
         active_gui.clone(),
     );
 

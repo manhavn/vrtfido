@@ -5,10 +5,19 @@ const runtime = isBrowser ? browser : chrome;
 const DEFAULT_API_BASE = "http://127.0.0.1:10209";
 
 async function callHttpApi(type, options) {
-  // Read config from storage
+  // Read connection config from sync storage and secret bearer token from local storage
   const cfg = await new Promise((resolve) => {
     runtime.storage.sync.get(["apiBaseUrl", "host", "port", "protocol"], (data) => resolve(data || {}));
   });
+  const localCfg = await new Promise((resolve) => {
+    runtime.storage.local.get(["apiBearerToken"], (data) => resolve(data || {}));
+  });
+  const storedToken = (localCfg.apiBearerToken || "").trim();
+  const explicitToken = options && typeof options.authTokenOverride === "string"
+    ? options.authTokenOverride.trim()
+    : null;
+  const effectiveToken = explicitToken !== null ? explicitToken : storedToken;
+
   let baseUrl = cfg.apiBaseUrl || DEFAULT_API_BASE;
   if (cfg.host && cfg.port) {
     const proto = cfg.protocol || "http";
@@ -26,6 +35,18 @@ async function callHttpApi(type, options) {
     endpoint = `${baseUrl}/api/passkey/get`;
   } else if (type === "CANDIDATES") {
     endpoint = `${baseUrl}/api/passkey/candidates`;
+  } else if (type === "AUTH_STATUS") {
+    endpoint = `${baseUrl}/api/auth/status`;
+    method = "GET";
+    body = undefined;
+  } else if (type === "API_TOKEN_SET") {
+    endpoint = `${baseUrl}/api/security/api-token`;
+    method = "POST";
+    body = { token: options && options.token ? String(options.token).trim() : "" };
+  } else if (type === "API_TOKEN_CLEAR") {
+    endpoint = `${baseUrl}/api/security/api-token`;
+    method = "DELETE";
+    body = undefined;
   } else if (type === "PING" || type === "STATUS") {
     endpoint = `${baseUrl}/api/status`;
     method = "GET";
@@ -57,11 +78,16 @@ async function callHttpApi(type, options) {
     throw new Error(`Unsupported API action type: ${type}`);
   }
 
+  const headers = {
+    "Content-Type": "application/json"
+  };
+  if (effectiveToken) {
+    headers["Authorization"] = `Bearer ${effectiveToken}`;
+  }
+
   const fetchOptions = {
     method,
-    headers: {
-      "Content-Type": "application/json"
-    }
+    headers
   };
   if (body !== undefined) {
     fetchOptions.body = JSON.stringify(body);
@@ -71,7 +97,13 @@ async function callHttpApi(type, options) {
 
   if (!response.ok) {
     const errorText = await response.text();
-    throw new Error(`HTTP ${response.status}: ${errorText || response.statusText}`);
+    const err = new Error(
+      response.status === 401
+        ? "HTTP 401: Unauthorized"
+        : `HTTP ${response.status}: ${errorText || response.statusText}`
+    );
+    err.status = response.status;
+    throw err;
   }
 
   const json = await response.json();
@@ -97,7 +129,7 @@ runtime.runtime.onMessage.addListener((message, sender, sendResponse) => {
     })
     .catch((err) => {
       console.error("[VrtFido Background] API call error:", err);
-      sendResponse({ error: err.message });
+      sendResponse({ error: err.message, status: err.status || null });
     });
   return true; // Keep asynchronous sendResponse channel open
 });

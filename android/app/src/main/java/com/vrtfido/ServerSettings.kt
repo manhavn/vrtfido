@@ -19,6 +19,7 @@ data class ServerBinding(
     val database: String,
     val dbType: String,
     val authToken: String,
+    val apiBearerToken: String = "",
     val debugMode: Boolean,
     val unlimitedFingerprints: Boolean,
     val language: String = ServerSettings.DEFAULT_LANGUAGE,
@@ -42,6 +43,9 @@ object ServerSettings {
     // A native picker change is a one-time override, not a permanent override of Web CMS.
     // Once Rust stores it as aaguid.active, the database becomes the source of truth.
     private const val PENDING_AAGUID_PROFILE = "pending_aaguid_profile"
+    private const val API_BEARER_TOKEN = "api_bearer_token"
+    private const val PENDING_API_BEARER_TOKEN_SET = "pending_api_bearer_token_set"
+    private const val PENDING_API_BEARER_TOKEN = "pending_api_bearer_token"
     // Loopback by default: the Web CMS has no authentication, so reaching it from the LAN is an
     // explicit choice (`0.0.0.0`) rather than something a fresh install is exposed to.
     const val DEFAULT_HOST = "127.0.0.1"
@@ -58,6 +62,7 @@ object ServerSettings {
             database = prefs.getString("database", DEFAULT_DATABASE) ?: DEFAULT_DATABASE,
             dbType = prefs.getString("db_type", "").orEmpty(),
             authToken = prefs.getString("auth_token", "").orEmpty(),
+            apiBearerToken = prefs.getString(API_BEARER_TOKEN, "").orEmpty(),
             debugMode = prefs.getBoolean("debug_mode", false),
             unlimitedFingerprints = prefs.getBoolean("unlimited_fingerprints", false),
             language = prefs.getString("language", DEFAULT_LANGUAGE) ?: DEFAULT_LANGUAGE,
@@ -95,6 +100,7 @@ object ServerSettings {
             .putString("database", binding.database)
             .putString("db_type", binding.dbType)
             .putString("auth_token", binding.authToken)
+            .putString(API_BEARER_TOKEN, binding.apiBearerToken)
             .putBoolean("debug_mode", binding.debugMode)
             .putBoolean("unlimited_fingerprints", binding.unlimitedFingerprints)
             .putString("language", binding.language)
@@ -214,5 +220,44 @@ object ServerSettings {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putBoolean("daemon_running", running)
             .commit()
+    }
+
+    /**
+     * Persists the API Bearer token locally and optionally queues a one-time DB sync for the
+     * next daemon start (used when changed while stopped). An empty token queued for sync clears
+     * the DB token on start.
+     */
+    @Synchronized
+    fun saveApiBearerToken(context: Context, token: String, queueDbSync: Boolean) {
+        val clean = token.trim()
+        val editor = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(API_BEARER_TOKEN, clean)
+        if (queueDbSync) {
+            editor.putBoolean(PENDING_API_BEARER_TOKEN_SET, true)
+            editor.putString(PENDING_API_BEARER_TOKEN, clean)
+        } else {
+            editor.remove(PENDING_API_BEARER_TOKEN_SET)
+            editor.remove(PENDING_API_BEARER_TOKEN)
+        }
+        editor.commit()
+    }
+
+    fun pendingApiBearerToken(context: Context): String? {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (!prefs.getBoolean(PENDING_API_BEARER_TOKEN_SET, false)) return null
+        return prefs.getString(PENDING_API_BEARER_TOKEN, "") ?: ""
+    }
+
+    @Synchronized
+    fun markApiBearerTokenApplied(context: Context, token: String) {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (prefs.getBoolean(PENDING_API_BEARER_TOKEN_SET, false) &&
+            (prefs.getString(PENDING_API_BEARER_TOKEN, "") ?: "") == token
+        ) {
+            prefs.edit()
+                .remove(PENDING_API_BEARER_TOKEN_SET)
+                .remove(PENDING_API_BEARER_TOKEN)
+                .commit()
+        }
     }
 }

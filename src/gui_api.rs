@@ -17,6 +17,7 @@ use std::time::Duration;
 pub(crate) struct PromptApi {
     host: String,
     port: u16,
+    api_token: Option<String>,
     /// One agent for the whole client: it keeps the loopback connection alive, so a poll does not
     /// open and tear down a TCP connection every tick.
     agent: ureq::Agent,
@@ -24,12 +25,25 @@ pub(crate) struct PromptApi {
 
 impl PromptApi {
     pub(crate) fn new(host: &str, port: u16) -> Self {
+        let api_token = std::env::var("VRTFIDO_API_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         Self {
             host: host.to_string(),
             port,
+            api_token,
             agent: ureq::AgentBuilder::new()
                 .timeout(Duration::from_secs(60))
                 .build(),
+        }
+    }
+
+    fn apply_auth(&self, req: ureq::Request) -> ureq::Request {
+        if let Some(ref token) = self.api_token {
+            req.set("Authorization", &format!("Bearer {token}"))
+        } else {
+            req
         }
     }
 
@@ -67,8 +81,7 @@ impl PromptApi {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(crate) fn get_authenticator(&self) -> Result<bool, String> {
         let response = self
-            .agent
-            .get(&self.url("/api/authenticator"))
+            .apply_auth(self.agent.get(&self.url("/api/authenticator")))
             .timeout(Duration::from_secs(2))
             .call()
             .map_err(|e| e.to_string())?;
@@ -82,8 +95,7 @@ impl PromptApi {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(crate) fn set_authenticator(&self, enabled: bool) -> Result<(), String> {
         let response = self
-            .agent
-            .post(&self.url("/api/authenticator"))
+            .apply_auth(self.agent.post(&self.url("/api/authenticator")))
             .timeout(Duration::from_secs(5))
             .send_json(serde_json::json!({ "enabled": enabled }))
             .map_err(|e| e.to_string())?;
@@ -101,8 +113,7 @@ impl PromptApi {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(crate) fn get_autostart(&self) -> Result<bool, String> {
         let response = self
-            .agent
-            .get(&self.url("/api/autostart"))
+            .apply_auth(self.agent.get(&self.url("/api/autostart")))
             .timeout(Duration::from_secs(2))
             .call()
             .map_err(|e| e.to_string())?;
@@ -129,8 +140,7 @@ impl PromptApi {
     /// daemon could not be reached at all.
     pub(crate) fn pending(&self) -> Result<Option<PendingPrompt>, String> {
         let response = self
-            .agent
-            .get(&self.url("/api/verify/pending"))
+            .apply_auth(self.agent.get(&self.url("/api/verify/pending")))
             .timeout(Duration::from_secs(2))
             .call()
             .map_err(|e| e.to_string())?;
@@ -217,8 +227,10 @@ impl PromptApi {
 
     pub(crate) fn enrollment_status(&self) -> Result<EnrollProgress, String> {
         let response = self
-            .agent
-            .get(&self.url("/api/security/fingerprints/enroll/status"))
+            .apply_auth(
+                self.agent
+                    .get(&self.url("/api/security/fingerprints/enroll/status")),
+            )
             .timeout(Duration::from_secs(2))
             .call()
             .map_err(|e| e.to_string())?;
@@ -249,8 +261,7 @@ impl PromptApi {
         timeout: Duration,
     ) -> Result<(), String> {
         match self
-            .agent
-            .post(&self.url(path))
+            .apply_auth(self.agent.post(&self.url(path)))
             .timeout(timeout)
             .send_json(payload)
         {
@@ -264,7 +275,11 @@ impl PromptApi {
 
     /// `POST` without a body, for the endpoints that take none.
     pub(crate) fn post_empty(&self, path: &str, timeout: Duration) -> Result<(), String> {
-        match self.agent.post(&self.url(path)).timeout(timeout).call() {
+        match self
+            .apply_auth(self.agent.post(&self.url(path)))
+            .timeout(timeout)
+            .call()
+        {
             Ok(response) => Self::read_result(response),
             Err(ureq::Error::Status(_, response)) => Self::read_result(response),
             Err(other) => Err(other.to_string()),

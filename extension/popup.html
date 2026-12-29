@@ -264,7 +264,7 @@
       color: var(--text-muted);
       font-weight: 600;
     }
-    input[type="text"], input[type="number"], select, input[type="search"] {
+    input[type="text"], input[type="password"], input[type="number"], select, input[type="search"] {
       width: 100%;
       padding: 8px 10px;
       border-radius: 8px;
@@ -275,8 +275,32 @@
       outline: none;
       transition: border-color 0.15s;
     }
-    input[type="text"]:focus, input[type="number"]:focus, select:focus, input[type="search"]:focus {
+    input[type="text"]:focus, input[type="password"]:focus, input[type="number"]:focus, select:focus, input[type="search"]:focus {
       border-color: var(--border-focus);
+    }
+    .token-input-row {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+    .token-input-row input {
+      flex: 1;
+      font-family: monospace;
+    }
+    .token-actions-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      margin-top: 6px;
+    }
+    .btn-danger-outline {
+      background: transparent;
+      border: 1px solid rgba(239, 68, 68, 0.45);
+      color: var(--danger);
+    }
+    .btn-danger-outline:hover {
+      background: var(--danger-bg);
+      border-color: var(--danger);
     }
     .url-preview {
       font-family: monospace;
@@ -709,6 +733,24 @@
     </div>
 
     <div class="url-preview" id="urlPreview">http://127.0.0.1:10209</div>
+
+    <div class="field" style="margin-bottom: 12px;">
+      <label id="txtLblApiToken" for="apiTokenInput">API Bearer Token</label>
+      <div class="token-input-row">
+        <input type="password" id="apiTokenInput" placeholder="Optional — required when server token is enabled" autocomplete="off">
+        <button type="button" class="icon-btn" id="btnToggleTokenVis" title="Show / Hide">👁️</button>
+        <button type="button" class="icon-btn" id="btnGenerateToken" title="Generate">🎲</button>
+        <button type="button" class="icon-btn" id="btnCopyToken" title="Copy">📋</button>
+      </div>
+      <div class="token-actions-row">
+        <button type="button" class="btn btn-secondary" id="btnApplyServerToken" style="font-size: 11px; padding: 6px 8px;">
+          <span>🔐</span> <span id="txtApplyServerToken">Save to Server DB</span>
+        </button>
+        <button type="button" class="btn btn-danger-outline" id="btnClearServerToken" style="font-size: 11px; padding: 6px 8px; display: none;">
+          <span>🗑️</span> <span id="txtClearServerToken">Clear Server Token</span>
+        </button>
+      </div>
+    </div>
 
     <div class="toggle-row" style="background: rgba(14, 165, 233, 0.08); border-color: rgba(56, 189, 248, 0.25);">
       <div class="toggle-text">

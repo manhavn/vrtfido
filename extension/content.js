@@ -30,6 +30,7 @@
       chooseAccount: "Chọn tài khoản đăng nhập:",
       noCredentialsFound: "Không tìm thấy Passkey nào cho trang web này trên máy chủ VrtFido.",
       serverUnreachable: "Không thể kết nối tới máy chủ VrtFido.",
+      unauthorizedError: "API Bearer Token không đúng hoặc bị thiếu (HTTP 401). Hãy kiểm tra cấu hình trong extension.",
       cancel: "Hủy",
       close: "Đóng",
       approve: "Xác nhận",
@@ -54,6 +55,7 @@
       chooseAccount: "Choose an account to sign in:",
       noCredentialsFound: "No Passkeys found for this website on VrtFido server.",
       serverUnreachable: "Cannot connect to VrtFido server.",
+      unauthorizedError: "Invalid or missing API Bearer Token (HTTP 401). Check your extension settings.",
       cancel: "Cancel",
       close: "Close",
       approve: "Approve",
@@ -457,9 +459,12 @@
       card.appendChild(el("div", "vrtfido-security-warning", t.securityWarning));
 
       if (isGetWithNoCreds) {
+        const is401 = candidatesError && String(candidatesError).includes("401");
         const alertBox = el("div", "vrtfido-alert");
         alertBox.appendChild(el("span", null, "⚠️"));
-        alertBox.appendChild(el("span", null, candidatesError ? t.serverUnreachable : t.noCredentialsFound));
+        alertBox.appendChild(
+          el("span", null, is401 ? t.unauthorizedError : (candidatesError ? t.serverUnreachable : t.noCredentialsFound))
+        );
         card.appendChild(alertBox);
       }
 

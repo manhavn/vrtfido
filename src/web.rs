@@ -1,9 +1,10 @@
 use crate::db::Db;
 use crate::security::SecurityEngine;
 use axum::{
-    extract::{Path, State},
-    http::{header, StatusCode},
-    response::{Html, IntoResponse},
+    extract::{Path, Request, State},
+    http::{header, HeaderMap, Method, StatusCode},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
     routing::{delete, get, post, put},
     Json, Router,
 };
@@ -19,6 +20,7 @@ pub struct AppState {
     pub uhid_connected: Arc<AtomicBool>,
     pub unlimited_fps: bool,
     pub port: u16,
+    pub internal_api_token: Option<String>,
 }
 #[derive(Serialize)]
 pub struct SystemStatus {
@@ -35,6 +37,24 @@ pub struct SystemStatus {
     pub database_backend: &'static str,
     pub aaguid: String,
     pub authenticator_enabled: bool,
+    pub api_token_configured: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct AuthStatusResponse {
+    pub token_required: bool,
+    pub authenticated: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct ApiTokenStatus {
+    pub enabled: bool,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct SetApiTokenRequest {
+    pub token: String,
 }
 
 #[derive(Deserialize)]
@@ -142,19 +162,145 @@ impl<T> ApiResponse<T> {
     }
 }
 
+fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let trimmed = raw.trim();
+    if trimmed.len() <= 7 {
+        return None;
+    }
+    let (scheme, rest) = trimmed.split_at(6);
+    if !scheme.eq_ignore_ascii_case("bearer") || !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let token = rest.trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_string())
+    }
+}
+
+async fn require_bearer_token(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if req.method() == Method::OPTIONS {
+        return next.run(req).await;
+    }
+    let candidate = extract_bearer_token(req.headers());
+    match crate::security::check_api_bearer_token(
+        &state.db,
+        candidate.as_deref(),
+        state.internal_api_token.as_deref(),
+    ) {
+        Ok(crate::security::ApiAuthCheck::NotRequired | crate::security::ApiAuthCheck::Valid) => {
+            next.run(req).await
+        }
+        Ok(crate::security::ApiAuthCheck::Invalid) => (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer realm=\"VrtFido\"")],
+            Json(ApiResponse::<()>::err(
+                "Unauthorized: valid Bearer token required",
+            )),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<()>::err(format!(
+                "Authentication check failed: {e}"
+            ))),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_auth_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let candidate = extract_bearer_token(&headers);
+    match crate::security::check_api_bearer_token(
+        &state.db,
+        candidate.as_deref(),
+        state.internal_api_token.as_deref(),
+    ) {
+        Ok(crate::security::ApiAuthCheck::NotRequired) => Json(ApiResponse::ok(
+            AuthStatusResponse {
+                token_required: false,
+                authenticated: true,
+            },
+        ))
+        .into_response(),
+        Ok(crate::security::ApiAuthCheck::Valid) => Json(ApiResponse::ok(AuthStatusResponse {
+            token_required: true,
+            authenticated: true,
+        }))
+        .into_response(),
+        Ok(crate::security::ApiAuthCheck::Invalid) => Json(ApiResponse::ok(AuthStatusResponse {
+            token_required: true,
+            authenticated: false,
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiResponse::<()>::err(format!(
+                "Authentication check failed: {e}"
+            ))),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_api_token_status(State(state): State<AppState>) -> Json<ApiResponse<ApiTokenStatus>> {
+    match crate::security::is_api_bearer_token_configured(&state.db) {
+        Ok(enabled) => {
+            let updated_at = if enabled {
+                crate::security::api_bearer_token_updated_at(&state.db)
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            Json(ApiResponse::ok(ApiTokenStatus {
+                enabled,
+                updated_at,
+            }))
+        }
+        Err(e) => Json(ApiResponse::err(e.to_string())),
+    }
+}
+
+async fn set_api_token(
+    State(state): State<AppState>,
+    Json(payload): Json<SetApiTokenRequest>,
+) -> Json<ApiResponse<ApiTokenStatus>> {
+    if let Err(e) = crate::security::set_api_bearer_token(&state.db, &payload.token) {
+        return Json(ApiResponse::err(e));
+    }
+    let updated_at = crate::security::api_bearer_token_updated_at(&state.db)
+        .ok()
+        .flatten();
+    Json(ApiResponse::ok(ApiTokenStatus {
+        enabled: true,
+        updated_at,
+    }))
+}
+
+async fn delete_api_token(State(state): State<AppState>) -> Json<ApiResponse<ApiTokenStatus>> {
+    if let Err(e) = crate::security::clear_api_bearer_token(&state.db) {
+        return Json(ApiResponse::err(e));
+    }
+    Json(ApiResponse::ok(ApiTokenStatus {
+        enabled: false,
+        updated_at: None,
+    }))
+}
+
 pub fn create_router(state: AppState) -> Router {
-    Router::new()
-        .route("/", get(index_html))
-        .route("/favicon.ico", get(favicon_ico))
-        .route("/icon.svg", get(icon_svg))
-        .route("/icon-192.png", get(icon_png))
+    let protected_api = Router::new()
         .route("/api/status", get(get_status))
         .route(
             "/api/authenticator",
             get(get_authenticator).post(set_authenticator),
         )
-        // Android must probe the listener without waiting on a stalled primary database.
-        .route("/api/health", get(|| async { axum::http::StatusCode::OK }))
         .route("/api/credentials", get(list_credentials))
         .route("/api/credentials/{id}", put(update_credential))
         .route("/api/credentials/{id}", delete(delete_credential))
@@ -171,6 +317,12 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/security", get(get_security))
         .route("/api/security/pin", post(set_pin))
         .route("/api/security/pin", delete(remove_pin))
+        .route(
+            "/api/security/api-token",
+            get(get_api_token_status)
+                .post(set_api_token)
+                .delete(delete_api_token),
+        )
         .route("/api/security/fingerprints", post(add_fingerprint))
         .route(
             "/api/security/fingerprints/enroll/start",
@@ -201,8 +353,6 @@ pub fn create_router(state: AppState) -> Router {
         )
         .route("/api/aaguid/profiles/{uuid}", delete(delete_aaguid_profile))
         .route("/api/aaguid/active", post(set_active_aaguid_profile))
-        .route("/vendor/jsqr.js", get(vendor_jsqr_js))
-        .route("/vendor/qrcode.js", get(vendor_qrcode_js))
         .route("/api/totp", get(list_totp_accounts).post(add_totp_account))
         .route("/api/totp/preview", post(preview_totp_code))
         .route("/api/totp/{id}/increment", post(increment_totp_counter))
@@ -217,6 +367,22 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/passkey/candidates", post(passkey_candidates))
         .route("/api/passkey/create", post(passkey_create))
         .route("/api/passkey/get", post(passkey_get))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_bearer_token,
+        ));
+
+    Router::new()
+        .route("/", get(index_html))
+        .route("/favicon.ico", get(favicon_ico))
+        .route("/icon.svg", get(icon_svg))
+        .route("/icon-192.png", get(icon_png))
+        .route("/vendor/jsqr.js", get(vendor_jsqr_js))
+        .route("/vendor/qrcode.js", get(vendor_qrcode_js))
+        // Android must probe the listener without waiting on a stalled primary database.
+        .route("/api/health", get(|| async { axum::http::StatusCode::OK }))
+        .route("/api/auth/status", get(get_auth_status))
+        .merge(protected_api)
         .with_state(state)
 }
 
@@ -248,6 +414,8 @@ async fn get_status(State(state): State<AppState>) -> Json<ApiResponse<SystemSta
         database_backend: state.db.backend_name(),
         aaguid: crate::passkey::aaguid_string(),
         authenticator_enabled: authenticator_enabled(&state.db),
+        api_token_configured: crate::security::is_api_bearer_token_configured(&state.db)
+            .unwrap_or(false),
     }))
 }
 
@@ -584,6 +752,14 @@ fn settings_map(db: &crate::db::Db) -> std::collections::BTreeMap<String, String
     map
 }
 
+fn strip_internal_settings(map: &mut std::collections::BTreeMap<String, String>) {
+    // Never expose raw TOTP secrets or API bearer token hashes/salts via generic settings.
+    map.remove(crate::totp::APP_SETTING_TOTP_ACCOUNTS);
+    map.remove(crate::security::SETTING_API_TOKEN_HASH);
+    map.remove(crate::security::SETTING_API_TOKEN_SALT);
+    map.remove(crate::security::SETTING_API_TOKEN_UPDATED_AT);
+}
+
 async fn get_settings(
     State(state): State<AppState>,
 ) -> Json<ApiResponse<std::collections::BTreeMap<String, String>>> {
@@ -593,8 +769,7 @@ async fn get_settings(
     };
     let mut map = settings_map(&state.db);
     map.extend(stored);
-    // Never expose raw TOTP secrets via the generic settings endpoint.
-    map.remove(crate::totp::APP_SETTING_TOTP_ACCOUNTS);
+    strip_internal_settings(&mut map);
     Json(ApiResponse::ok(map))
 }
 
@@ -722,6 +897,7 @@ async fn update_settings(
 
     let mut map = settings_map(&state.db);
     map.extend(state.db.get_app_settings().unwrap_or_default());
+    strip_internal_settings(&mut map);
     Json(ApiResponse::ok(map))
 }
 
@@ -1663,6 +1839,9 @@ async fn index_html() -> Html<&'static str> {
             <button class="btn btn-secondary" onclick="openExportModal()" data-i18n="btn.export" style="margin-right: 0.25rem;">
                 📤 Export Database
             </button>
+            <button id="lockTokenBtn" class="btn btn-secondary" onclick="lockWebSession()" data-i18n="btn.lock" style="display: none;">
+                🔒 Lock
+            </button>
             <div class="lang-toggle" role="group" aria-label="Language / Ngôn ngữ">
                 <button class="lang-btn" data-lang="en" onclick="setLanguage('en')">EN</button>
                 <button class="lang-btn" data-lang="vi" onclick="setLanguage('vi')">VI</button>
@@ -1678,7 +1857,7 @@ async fn index_html() -> Html<&'static str> {
         <div class="tabs">
             <button class="tab-btn active" onclick="switchTab('tab-creds')"><span data-i18n="tab.creds">🔑 Passkey Credentials</span> (<span id="credCount">0</span>)</button>
             <button class="tab-btn" onclick="switchTab('tab-totp')"><span data-i18n="tab.totp">⏱️ Authenticator (TOTP)</span> (<span id="totpCount">0</span>)</button>
-            <button class="tab-btn desktop-only" onclick="switchTab('tab-security')"><span data-i18n="tab.security">🛡️ Security & Biometrics</span></button>
+            <button class="tab-btn" onclick="switchTab('tab-security')"><span data-i18n="tab.security">🛡️ Security & Biometrics</span></button>
             <button class="tab-btn" onclick="switchTab('tab-logs')"><span data-i18n="tab.logs">📜 Audit Trail</span></button>
             <button class="tab-btn" onclick="switchTab('tab-debug')"><span data-i18n="tab.debug">🐞 Debug Logs</span></button>
             <button class="tab-btn" onclick="switchTab('tab-profiles')"><span data-i18n="tab.profiles">🪪 AAGUID Profiles</span></button>
@@ -1718,8 +1897,33 @@ async fn index_html() -> Html<&'static str> {
         </div>
 
         <!-- TAB 2: SECURITY & BIOMETRICS -->
-        <div id="tab-security" class="tab-content desktop-only">
-            <div class="grid-2">
+        <div id="tab-security" class="tab-content">
+            <!-- API BEARER TOKEN PROTECTION -->
+            <div class="card">
+                <div class="card-header">
+                    <div class="card-title" data-i18n="sec.apiToken.title">🔐 API Bearer Token</div>
+                    <span id="apiTokenBadge" class="badge-status badge-offline" data-i18n="sec.apiToken.notConfigured">Not Configured</span>
+                </div>
+                <p class="card-subtitle" data-i18n="sec.apiToken.desc">
+                    Require Authorization: Bearer &lt;token&gt; on API requests. Stored securely as a salted SHA-256 hash in the database.
+                </p>
+                <div class="form-group">
+                    <label class="form-label" for="apiTokenInput" data-i18n="sec.apiToken.label">Bearer Token:</label>
+                    <div class="input-row">
+                        <input type="password" id="apiTokenInput" class="form-control mono-code" autocomplete="new-password" placeholder="Enter or generate a Bearer token" data-i18n-placeholder="sec.apiToken.placeholder">
+                        <button type="button" class="btn btn-secondary" id="apiTokenToggleVis" onclick="toggleTokenInputVisibility('apiTokenInput', this)" title="Show / Hide">👁️</button>
+                    </div>
+                </div>
+                <div id="apiTokenUpdatedAt" style="font-size: 0.78rem; color: var(--text-muted); margin-bottom: 0.75rem; display: none;"></div>
+                <div class="form-actions">
+                    <button type="button" class="btn btn-secondary" onclick="generateApiToken()" data-i18n="sec.apiToken.generate">🎲 Generate</button>
+                    <button type="button" class="btn btn-secondary" onclick="copyApiToken(this)" data-i18n="sec.apiToken.copy">📋 Copy</button>
+                    <button type="button" class="btn btn-primary" onclick="submitApiToken()" data-i18n="sec.apiToken.save">💾 Save Token</button>
+                    <button type="button" class="btn btn-danger" id="removeApiTokenBtn" style="display: none;" onclick="removeApiToken()" data-i18n="sec.apiToken.remove">🗑️ Remove Token</button>
+                </div>
+            </div>
+
+            <div class="grid-2 desktop-only">
                 <!-- 6-Digit PIN -->
                 <div class="card">
                     <div class="card-header">
@@ -1773,7 +1977,7 @@ async fn index_html() -> Html<&'static str> {
                 </div>
             </div>
 
-            <div class="card">
+            <div class="card desktop-only">
                 <div class="card-header">
                     <div class="card-title" data-i18n="sec.future.title">🚀 Extended Biometrics (Future Technologies)</div>
                 </div>
@@ -2084,6 +2288,30 @@ async fn index_html() -> Html<&'static str> {
                         </div>
                     </details>
                 </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- API BEARER TOKEN GATE MODAL -->
+    <div id="tokenGateModal" class="modal-overlay" style="z-index: 200; display: none;">
+        <div class="modal-box" style="max-width: 460px;">
+            <div class="modal-icon"><img class="modal-logo" src="/icon.svg" alt="VrtFido"></div>
+            <div class="modal-title" data-i18n="token.gate.title">API Bearer Token Required</div>
+            <p style="font-size: 0.9rem; color: var(--text-muted); margin-bottom: 1rem;" data-i18n="token.gate.desc">
+                This VrtFido server is protected by a Bearer token. Enter the token to access the Web CMS.
+            </p>
+            <div class="form-group" style="text-align: left;">
+                <label class="form-label" for="tokenGateInput" data-i18n="token.gate.label">Bearer Token</label>
+                <div class="input-row">
+                    <input type="password" id="tokenGateInput" class="form-control mono-code" autocomplete="off"
+                           placeholder="Enter API Bearer token" data-i18n-placeholder="token.gate.placeholder"
+                           onkeydown="if(event.key === 'Enter') submitTokenGate()">
+                    <button type="button" class="btn btn-secondary" id="tokenGateToggleVis" onclick="toggleTokenInputVisibility('tokenGateInput', this)" title="Show / Hide">👁️</button>
+                </div>
+            </div>
+            <div id="tokenGateError" style="font-size: 0.82rem; color: var(--danger); margin-bottom: 0.75rem; display: none;"></div>
+            <div class="modal-actions">
+                <button type="button" class="btn btn-primary" id="tokenGateSubmitBtn" onclick="submitTokenGate()" data-i18n="token.gate.unlock">🔓 Unlock</button>
             </div>
         </div>
     </div>
@@ -2512,6 +2740,31 @@ async fn index_html() -> Html<&'static str> {
                 'common.errorClearing': 'Error clearing logs',
                 'common.confirm': 'Confirm',
                 'btn.export': '📤 Export Database',
+                'btn.lock': '🔒 Lock',
+                'token.gate.title': 'API Bearer Token Required',
+                'token.gate.desc': 'This VrtFido server is protected by a Bearer token. Enter the token to access the Web CMS.',
+                'token.gate.label': 'Bearer Token',
+                'token.gate.placeholder': 'Enter API Bearer token',
+                'token.gate.unlock': '🔓 Unlock',
+                'token.gate.invalid': 'Invalid or missing Bearer token.',
+                'token.gate.empty': 'Please enter a Bearer token.',
+                'token.gate.error': 'Could not verify token.',
+                'sec.apiToken.title': '🔐 API Bearer Token',
+                'sec.apiToken.desc': 'Require Authorization: Bearer <token> on API requests. Stored securely as a salted SHA-256 hash in the database.',
+                'sec.apiToken.label': 'Bearer Token:',
+                'sec.apiToken.placeholder': 'Enter or generate a Bearer token',
+                'sec.apiToken.active': 'Active',
+                'sec.apiToken.notConfigured': 'Not Configured',
+                'sec.apiToken.generate': '🎲 Generate',
+                'sec.apiToken.copy': '📋 Copy',
+                'sec.apiToken.save': '💾 Save Token',
+                'sec.apiToken.remove': '🗑️ Remove Token',
+                'sec.apiToken.saved': 'API Bearer token saved! Keep a copy for your extension and Android app.',
+                'sec.apiToken.removed': 'API Bearer token removed.',
+                'sec.apiToken.confirmRemove': 'Remove the API Bearer token? API endpoints will become accessible without a token.',
+                'sec.apiToken.empty': 'Please enter or generate a Bearer token first.',
+                'sec.apiToken.updatedAt': 'Updated: {t}',
+                'sec.apiToken.copied': '✅ Copied',
                 'export.title': 'Authenticate to export database',
                 'export.desc': 'The export contains every credential, fingerprint, PIN hash and log. Verify yourself first.',
                 'export.method.label': 'Verification method',
@@ -2733,6 +2986,31 @@ async fn index_html() -> Html<&'static str> {
                 'common.errorClearing': 'Lỗi khi xoá nhật ký',
                 'common.confirm': 'Xác nhận',
                 'btn.export': '📤 Xuất cơ sở dữ liệu',
+                'btn.lock': '🔒 Khoá',
+                'token.gate.title': 'Yêu cầu API Bearer Token',
+                'token.gate.desc': 'Máy chủ VrtFido này được bảo vệ bằng Bearer token. Nhập token để truy cập Web CMS.',
+                'token.gate.label': 'Bearer Token',
+                'token.gate.placeholder': 'Nhập API Bearer token',
+                'token.gate.unlock': '🔓 Mở khoá',
+                'token.gate.invalid': 'Bearer token không đúng hoặc đã hết hạn.',
+                'token.gate.empty': 'Vui lòng nhập Bearer token.',
+                'token.gate.error': 'Không thể kiểm tra token.',
+                'sec.apiToken.title': '🔐 API Bearer Token',
+                'sec.apiToken.desc': 'Bắt buộc header Authorization: Bearer <token> cho các request API. Token được lưu an toàn trong database dưới dạng SHA-256 có salt.',
+                'sec.apiToken.label': 'Bearer Token:',
+                'sec.apiToken.placeholder': 'Nhập hoặc tạo ngẫu nhiên Bearer token',
+                'sec.apiToken.active': 'Đang bật',
+                'sec.apiToken.notConfigured': 'Chưa thiết lập',
+                'sec.apiToken.generate': '🎲 Tạo ngẫu nhiên',
+                'sec.apiToken.copy': '📋 Sao chép',
+                'sec.apiToken.save': '💾 Lưu Token',
+                'sec.apiToken.remove': '🗑️ Xoá Token',
+                'sec.apiToken.saved': 'Đã lưu API Bearer token! Hãy sao lưu token để cấu hình cho extension và app Android.',
+                'sec.apiToken.removed': 'Đã xoá API Bearer token.',
+                'sec.apiToken.confirmRemove': 'Xoá API Bearer token? Các API sẽ không còn yêu cầu token.',
+                'sec.apiToken.empty': 'Vui lòng nhập hoặc tạo Bearer token trước.',
+                'sec.apiToken.updatedAt': 'Cập nhật: {t}',
+                'sec.apiToken.copied': '✅ Đã chép',
                 'export.title': 'Xác thực để xuất cơ sở dữ liệu',
                 'export.desc': 'Xuất chứa toàn bộ khoá, vân tay, mã băm PIN và nhật ký. Hãy xác minh trước.',
                 'export.method.label': 'Phương thức xác thực',
@@ -2839,6 +3117,270 @@ async fn index_html() -> Html<&'static str> {
         }
 
         let authenticatorEnabledState = true;
+        let apiTokenConfigured = false;
+        let isTokenLocked = false;
+        const API_TOKEN_STORAGE_KEY = 'vrtfido_api_token';
+
+        function getStoredApiToken() {
+            try { return (localStorage.getItem(API_TOKEN_STORAGE_KEY) || '').trim(); } catch (_) { return ''; }
+        }
+
+        function setStoredApiToken(token) {
+            try {
+                const clean = String(token || '').trim();
+                if (clean) localStorage.setItem(API_TOKEN_STORAGE_KEY, clean);
+                else localStorage.removeItem(API_TOKEN_STORAGE_KEY);
+            } catch (_) {}
+        }
+
+        function clearStoredApiToken() {
+            try { localStorage.removeItem(API_TOKEN_STORAGE_KEY); } catch (_) {}
+        }
+
+        function updateLockButtonVisibility() {
+            const btn = document.getElementById('lockTokenBtn');
+            if (btn) btn.style.display = (apiTokenConfigured && !isTokenLocked) ? 'inline-flex' : 'none';
+        }
+
+        function toggleTokenInputVisibility(inputId, btn) {
+            const input = document.getElementById(inputId);
+            if (!input) return;
+            const show = input.type === 'password';
+            input.type = show ? 'text' : 'password';
+            if (btn) btn.textContent = show ? '🙈' : '👁️';
+        }
+
+        function showTokenGate(errorMsg) {
+            isTokenLocked = true;
+            stopStatusPolling();
+            stopPendingPolling();
+            stopTotpTimer();
+            updateLockButtonVisibility();
+            const errEl = document.getElementById('tokenGateError');
+            if (errEl) {
+                if (errorMsg) {
+                    errEl.textContent = errorMsg;
+                    errEl.style.display = 'block';
+                } else {
+                    errEl.textContent = '';
+                    errEl.style.display = 'none';
+                }
+            }
+            const modal = document.getElementById('tokenGateModal');
+            if (modal) modal.style.display = 'flex';
+            const input = document.getElementById('tokenGateInput');
+            if (input) setTimeout(() => input.focus(), 50);
+        }
+
+        function hideTokenGate() {
+            isTokenLocked = false;
+            const modal = document.getElementById('tokenGateModal');
+            if (modal) modal.style.display = 'none';
+            const errEl = document.getElementById('tokenGateError');
+            if (errEl) {
+                errEl.textContent = '';
+                errEl.style.display = 'none';
+            }
+            updateLockButtonVisibility();
+        }
+
+        async function apiFetch(url, options) {
+            const opts = Object.assign({}, options || {});
+            const headers = new Headers(opts.headers || {});
+            const token = getStoredApiToken();
+            if (token && !headers.has('Authorization')) {
+                headers.set('Authorization', `Bearer ${token}`);
+            }
+            opts.headers = headers;
+            const res = await fetch(url, opts);
+            if (res.status === 401) {
+                apiTokenConfigured = true;
+                showTokenGate(t('token.gate.invalid'));
+                throw new Error('HTTP 401: Unauthorized');
+            }
+            return res;
+        }
+
+        async function submitTokenGate() {
+            const input = document.getElementById('tokenGateInput');
+            const errEl = document.getElementById('tokenGateError');
+            const btn = document.getElementById('tokenGateSubmitBtn');
+            const candidate = (input ? input.value : '').trim();
+            if (!candidate) {
+                if (errEl) {
+                    errEl.textContent = t('token.gate.empty');
+                    errEl.style.display = 'block';
+                }
+                return;
+            }
+            if (btn) btn.disabled = true;
+            try {
+                const res = await fetch('/api/auth/status', {
+                    headers: { 'Authorization': `Bearer ${candidate}` }
+                });
+                const json = await res.json();
+                if (!json.success || !json.data) {
+                    if (errEl) {
+                        errEl.textContent = json.error || t('token.gate.error');
+                        errEl.style.display = 'block';
+                    }
+                    return;
+                }
+                if (json.data.token_required && !json.data.authenticated) {
+                    if (errEl) {
+                        errEl.textContent = t('token.gate.invalid');
+                        errEl.style.display = 'block';
+                    }
+                    return;
+                }
+                setStoredApiToken(candidate);
+                if (input) input.value = '';
+                apiTokenConfigured = !!json.data.token_required;
+                hideTokenGate();
+                await initDashboardAfterAuth();
+            } catch (e) {
+                if (errEl) {
+                    errEl.textContent = t('token.gate.error') + ' ' + String(e.message || e);
+                    errEl.style.display = 'block';
+                }
+            } finally {
+                if (btn) btn.disabled = false;
+            }
+        }
+
+        function lockWebSession() {
+            clearStoredApiToken();
+            credCache = [];
+            totpAccountsCache = [];
+            const credBody = document.getElementById('credTableBody');
+            if (credBody) credBody.innerHTML = '';
+            const totpList = document.getElementById('totpList');
+            if (totpList) totpList.innerHTML = '';
+            const verifyModal = document.getElementById('verifyModal');
+            if (verifyModal) verifyModal.style.display = 'none';
+            currentPromptId = null;
+            showTokenGate('');
+        }
+
+        function generateApiToken() {
+            const bytes = new Uint8Array(32);
+            crypto.getRandomValues(bytes);
+            let binary = '';
+            bytes.forEach(b => { binary += String.fromCharCode(b); });
+            const token = btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+            const input = document.getElementById('apiTokenInput');
+            const toggleBtn = document.getElementById('apiTokenToggleVis');
+            if (input) {
+                input.value = token;
+                input.type = 'text';
+                if (toggleBtn) toggleBtn.textContent = '🙈';
+            }
+        }
+
+        async function copyApiToken(btn) {
+            const input = document.getElementById('apiTokenInput');
+            const value = (input ? input.value : '').trim() || getStoredApiToken();
+            if (!value) return;
+            try {
+                await navigator.clipboard.writeText(value);
+                if (btn) {
+                    const prev = btn.textContent;
+                    btn.textContent = t('sec.apiToken.copied');
+                    setTimeout(() => { btn.textContent = prev; }, 1200);
+                }
+            } catch (_) {
+                prompt(t('sec.apiToken.copy'), value);
+            }
+        }
+
+        function renderApiTokenStatus(status) {
+            const enabled = !!(status && status.enabled);
+            apiTokenConfigured = enabled;
+            updateLockButtonVisibility();
+            const badge = document.getElementById('apiTokenBadge');
+            const removeBtn = document.getElementById('removeApiTokenBtn');
+            const updatedEl = document.getElementById('apiTokenUpdatedAt');
+            if (badge) {
+                badge.classList.toggle('badge-online', enabled);
+                badge.classList.toggle('badge-offline', !enabled);
+                badge.textContent = t(enabled ? 'sec.apiToken.active' : 'sec.apiToken.notConfigured');
+            }
+            if (removeBtn) {
+                removeBtn.style.display = enabled ? 'inline-flex' : 'none';
+            }
+            if (updatedEl) {
+                if (enabled && status.updated_at) {
+                    updatedEl.textContent = t('sec.apiToken.updatedAt', { t: status.updated_at });
+                    updatedEl.style.display = 'block';
+                } else {
+                    updatedEl.textContent = '';
+                    updatedEl.style.display = 'none';
+                }
+            }
+        }
+
+        async function loadApiTokenStatus() {
+            try {
+                const res = await apiFetch('/api/security/api-token');
+                const json = await res.json();
+                if (json.success && json.data) {
+                    renderApiTokenStatus(json.data);
+                }
+            } catch (e) {
+                console.error(e);
+            }
+        }
+
+        async function submitApiToken() {
+            const input = document.getElementById('apiTokenInput');
+            const token = (input ? input.value : '').trim();
+            if (!token) {
+                alert(t('sec.apiToken.empty'));
+                return;
+            }
+            try {
+                const res = await apiFetch('/api/security/api-token', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ token })
+                });
+                const json = await res.json();
+                if (json.success && json.data) {
+                    setStoredApiToken(token);
+                    renderApiTokenStatus(json.data);
+                    alert(t('sec.apiToken.saved'));
+                    if (input) {
+                        input.value = '';
+                        input.type = 'password';
+                        const toggleBtn = document.getElementById('apiTokenToggleVis');
+                        if (toggleBtn) toggleBtn.textContent = '👁️';
+                    }
+                    fetchStatus();
+                } else {
+                    alert(t('common.error') + ': ' + (json.error || 'Failed to save token'));
+                }
+            } catch (e) {
+                alert(t('common.error') + ': ' + String(e.message || e));
+            }
+        }
+
+        async function removeApiToken() {
+            if (!confirm(t('sec.apiToken.confirmRemove'))) return;
+            try {
+                const res = await apiFetch('/api/security/api-token', { method: 'DELETE' });
+                const json = await res.json();
+                if (json.success && json.data) {
+                    clearStoredApiToken();
+                    renderApiTokenStatus(json.data);
+                    alert(t('sec.apiToken.removed'));
+                    fetchStatus();
+                } else {
+                    alert(t('common.error') + ': ' + (json.error || 'Failed to remove token'));
+                }
+            } catch (e) {
+                alert(t('common.error') + ': ' + String(e.message || e));
+            }
+        }
 
         function applyLanguage(lang) {
             currentLang = I18N[lang] ? lang : 'en';
@@ -2853,7 +3395,7 @@ async fn index_html() -> Html<&'static str> {
         async function loadSettings() {
             let language = 'en';
             try {
-                const res = await fetch('/api/settings');
+                const res = await apiFetch('/api/settings');
                 const json = await res.json();
                 if (json.success && json.data && json.data.language) language = json.data.language;
             } catch (e) {
@@ -2866,7 +3408,7 @@ async fn index_html() -> Html<&'static str> {
         async function setLanguage(lang) {
             applyLanguage(lang);
             try {
-                await fetch('/api/settings', {
+                await apiFetch('/api/settings', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ language: currentLang })
@@ -2899,7 +3441,7 @@ async fn index_html() -> Html<&'static str> {
             if (tabId !== 'tab-totp') stopOtpCamera();
             if (tabId === 'tab-creds') loadCredentials();
             if (tabId === 'tab-totp') { loadTotpAccounts(); renderOtpTags(); }
-            if (tabId === 'tab-security') loadSecurity();
+            if (tabId === 'tab-security') { loadSecurity(); loadApiTokenStatus(); }
             if (tabId === 'tab-logs') loadAuditLogs();
             if (tabId === 'tab-debug') loadDebugLogs();
             if (tabId === 'tab-profiles') loadAaguidProfiles();
@@ -2922,7 +3464,7 @@ async fn index_html() -> Html<&'static str> {
             if (btn) btn.disabled = true;
             try {
                 const next = !authenticatorEnabledState;
-                const res = await fetch('/api/authenticator', {
+                const res = await apiFetch('/api/authenticator', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ enabled: next })
@@ -2943,7 +3485,7 @@ async fn index_html() -> Html<&'static str> {
 
         async function fetchStatus() {
             try {
-                const res = await fetch('/api/status');
+                const res = await apiFetch('/api/status');
                 const json = await res.json();
                 if (json.success) {
                     const s = json.data;
@@ -3031,11 +3573,11 @@ async fn index_html() -> Html<&'static str> {
 
         async function loadCredentials(sync) {
             if (sync) {
-                try { await fetch('/api/database/sync', { method: 'POST' }); } catch (_) {}
+                try { await apiFetch('/api/database/sync', { method: 'POST' }); } catch (_) {}
             }
             const tbody = document.getElementById('credTableBody');
             try {
-                const res = await fetch('/api/credentials');
+                const res = await apiFetch('/api/credentials');
                 const json = await res.json();
                 if (json.success && Array.isArray(json.data)) {
                     credCache = json.data;
@@ -3055,7 +3597,7 @@ async fn index_html() -> Html<&'static str> {
             const newDisplay = prompt(t('creds.promptDisplay'), oldDisplay);
             if (newDisplay === null) return;
 
-            const res = await fetch(`/api/credentials/${id}`, {
+            const res = await apiFetch(`/api/credentials/${id}`, {
                 method: 'PUT',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ user_name: newName, user_display_name: newDisplay })
@@ -3070,7 +3612,7 @@ async fn index_html() -> Html<&'static str> {
 
         async function deleteCredential(id, rpId) {
             if (!confirm(t('creds.confirmDelete', { rp: rpId }))) return;
-            const res = await fetch(`/api/credentials/${id}`, { method: 'DELETE' });
+            const res = await apiFetch(`/api/credentials/${id}`, { method: 'DELETE' });
             const json = await res.json();
             if (json.success) {
                 loadCredentials();
@@ -3081,7 +3623,7 @@ async fn index_html() -> Html<&'static str> {
 
         async function loadSecurity() {
             try {
-                const res = await fetch('/api/security');
+                const res = await apiFetch('/api/security');
                 const json = await res.json();
                 if (json.success) {
                     const sec = json.data.settings;
@@ -3142,7 +3684,7 @@ async fn index_html() -> Html<&'static str> {
                 payload.old_pin = oldPin;
             }
 
-            const res = await fetch('/api/security/pin', {
+            const res = await apiFetch('/api/security/pin', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(payload)
@@ -3162,7 +3704,7 @@ async fn index_html() -> Html<&'static str> {
             const current_pin = prompt(t('pin.confirmRemoval'));
             if (!current_pin) return;
 
-            const res = await fetch('/api/security/pin', {
+            const res = await apiFetch('/api/security/pin', {
                 method: 'DELETE',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ current_pin })
@@ -3178,7 +3720,7 @@ async fn index_html() -> Html<&'static str> {
 
         async function loadAaguidProfiles() {
             try {
-                const res = await fetch('/api/aaguid/profiles');
+                const res = await apiFetch('/api/aaguid/profiles');
                 const json = await res.json();
                 if (json.success && json.data) {
                     renderAaguidProfiles(json.data);
@@ -3248,7 +3790,7 @@ async fn index_html() -> Html<&'static str> {
             }
             const activate = !!(activateEl && activateEl.checked);
             try {
-                const res = await fetch('/api/aaguid/profiles', {
+                const res = await apiFetch('/api/aaguid/profiles', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ name, uuid, activate })
@@ -3270,7 +3812,7 @@ async fn index_html() -> Html<&'static str> {
 
         async function activateAaguidProfile(id) {
             try {
-                const res = await fetch('/api/aaguid/active', {
+                const res = await apiFetch('/api/aaguid/active', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ id })
@@ -3291,7 +3833,7 @@ async fn index_html() -> Html<&'static str> {
         async function deleteAaguidProfile(uuid, name) {
             if (!confirm(t('aaguid.confirmDelete', { name }))) return;
             try {
-                const res = await fetch('/api/aaguid/profiles/' + encodeURIComponent(uuid), {
+                const res = await apiFetch('/api/aaguid/profiles/' + encodeURIComponent(uuid), {
                     method: 'DELETE'
                 });
                 const json = await res.json();
@@ -3322,7 +3864,7 @@ async fn index_html() -> Html<&'static str> {
             document.getElementById('enrollProgressBar').style.width = '10%';
             document.getElementById('enrollIcon').innerText = '🖐️';
 
-            const res = await fetch('/api/security/fingerprints/enroll/start', {
+            const res = await apiFetch('/api/security/fingerprints/enroll/start', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ name })
@@ -3340,7 +3882,7 @@ async fn index_html() -> Html<&'static str> {
 
         async function pollEnrollProgress() {
             try {
-                const res = await fetch('/api/security/fingerprints/enroll/status');
+                const res = await apiFetch('/api/security/fingerprints/enroll/status');
                 const json = await res.json();
                 if (json.success && json.data) {
                     const p = json.data;
@@ -3383,13 +3925,13 @@ async fn index_html() -> Html<&'static str> {
                 clearInterval(enrollInterval);
                 enrollInterval = null;
             }
-            await fetch('/api/security/fingerprints/enroll/cancel', { method: 'POST' });
+            await apiFetch('/api/security/fingerprints/enroll/cancel', { method: 'POST' });
             document.getElementById('enrollModal').style.display = 'none';
         }
 
         async function deleteFp(id) {
             if (!confirm(t('fp.deleteConfirm'))) return;
-            const res = await fetch(`/api/security/fingerprints/${id}`, { method: 'DELETE' });
+            const res = await apiFetch(`/api/security/fingerprints/${id}`, { method: 'DELETE' });
             const json = await res.json();
             if (json.success) {
                 loadSecurity();
@@ -3400,11 +3942,11 @@ async fn index_html() -> Html<&'static str> {
 
         async function loadAuditLogs(sync) {
             if (sync) {
-                try { await fetch('/api/database/sync', { method: 'POST' }); } catch (_) {}
+                try { await apiFetch('/api/database/sync', { method: 'POST' }); } catch (_) {}
             }
             const tbody = document.getElementById('auditTableBody');
             try {
-                const res = await fetch('/api/logs');
+                const res = await apiFetch('/api/logs');
                 const json = await res.json();
                 if (json.success && json.data.length > 0) {
                     tbody.innerHTML = json.data.map(l => {
@@ -3431,11 +3973,11 @@ async fn index_html() -> Html<&'static str> {
 
         async function loadDebugLogs(sync) {
             if (sync) {
-                try { await fetch('/api/database/sync', { method: 'POST' }); } catch (_) {}
+                try { await apiFetch('/api/database/sync', { method: 'POST' }); } catch (_) {}
             }
             const tbody = document.getElementById('debugTableBody');
             try {
-                const res = await fetch('/api/debug-logs');
+                const res = await apiFetch('/api/debug-logs');
                 const json = await res.json();
                 if (json.success && json.data.length > 0) {
                     tbody.innerHTML = json.data.map(d => `
@@ -3457,7 +3999,7 @@ async fn index_html() -> Html<&'static str> {
         async function cleanAuditLogs() {
             if (!confirm(t('logs.clearConfirm'))) return;
             try {
-                const res = await fetch('/api/logs', { method: 'DELETE' });
+                const res = await apiFetch('/api/logs', { method: 'DELETE' });
                 const json = await res.json();
                 if (json.success) {
                     loadAuditLogs();
@@ -3472,7 +4014,7 @@ async fn index_html() -> Html<&'static str> {
         async function cleanDebugLogs() {
             if (!confirm("Are you sure you want to clear all Debug Logs?")) return;
             try {
-                const res = await fetch('/api/debug-logs', { method: 'DELETE' });
+                const res = await apiFetch('/api/debug-logs', { method: 'DELETE' });
                 const json = await res.json();
                 if (json.success) {
                     loadDebugLogs();
@@ -3487,7 +4029,7 @@ async fn index_html() -> Html<&'static str> {
         async function cleanAllLogs() {
             if (!confirm("Are you sure you want to clear ALL logs (both Audit and Debug)?")) return;
             try {
-                const res = await fetch('/api/logs/clean', { method: 'POST' });
+                const res = await apiFetch('/api/logs/clean', { method: 'POST' });
                 const json = await res.json();
                 if (json.success) {
                     loadAuditLogs();
@@ -3503,7 +4045,7 @@ async fn index_html() -> Html<&'static str> {
         // --- POLLING REAL-TIME WEBAUTHN REQUEST MODAL ---
         async function pollPendingVerification() {
             try {
-                const res = await fetch('/api/verify/pending');
+                const res = await apiFetch('/api/verify/pending');
                 const json = await res.json();
                 if (json.success && json.data) {
                     const p = json.data;
@@ -3540,7 +4082,7 @@ async fn index_html() -> Html<&'static str> {
 
                             accountSelect.onchange = async () => {
                                 if (currentPromptId && accountSelect.value) {
-                                    await fetch('/api/verify/select', {
+                                    await apiFetch('/api/verify/select', {
                                         method: 'POST',
                                         headers: { 'Content-Type': 'application/json' },
                                         body: JSON.stringify({
@@ -3599,7 +4141,7 @@ async fn index_html() -> Html<&'static str> {
         async function onRememberToggle() {
             const enabled = document.getElementById('rememberToggle').checked;
             try {
-                await fetch('/api/verify/remember', {
+                await apiFetch('/api/verify/remember', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ enabled })
@@ -3631,7 +4173,7 @@ async fn index_html() -> Html<&'static str> {
             const credential_id = (accountSelect && accountSelect.value) ? accountSelect.value : null;
             const remember = document.getElementById('rememberToggle').checked;
 
-            const res = await fetch('/api/verify/approve', {
+            const res = await apiFetch('/api/verify/approve', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ request_id: currentPromptId, method, pin, credential_id, remember })
@@ -3649,7 +4191,7 @@ async fn index_html() -> Html<&'static str> {
         }
         async function submitModalReject() {
             if (!currentPromptId) return;
-            await fetch('/api/verify/reject', {
+            await apiFetch('/api/verify/reject', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ request_id: currentPromptId, reason: "Rejected on Web CMS" })
@@ -3685,7 +4227,7 @@ async fn index_html() -> Html<&'static str> {
             let pinOk = false;
             let fpCount = 0;
             try {
-                const sec = await fetch('/api/security').then(r => r.json());
+                const sec = await apiFetch('/api/security').then(r => r.json());
                 if (sec && sec.success) {
                     pinOk = !!sec.data.settings.pin_enabled;
                     fpCount = sec.data.fingerprints ? sec.data.fingerprints.length : 0;
@@ -3739,7 +4281,7 @@ async fn index_html() -> Html<&'static str> {
             }
 
             try {
-                const res = await fetch('/api/database/export/auth', {
+                const res = await apiFetch('/api/database/export/auth', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(payload)
@@ -4039,7 +4581,7 @@ async fn index_html() -> Html<&'static str> {
                         (mac[offset + 3] & 0xff);
                     code = String(binary % Math.pow(10, digits)).padStart(digits, '0');
                 } else {
-                    const res = await fetch('/api/totp/preview', {
+                    const res = await apiFetch('/api/totp/preview', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ secret: otpExtractedSecret, otp_type: mode, algorithm: alg, digits, period, counter: counterVal })
@@ -4494,7 +5036,7 @@ async fn index_html() -> Html<&'static str> {
             if (totpLoading) return;
             totpLoading = true;
             try {
-                const res = await fetch('/api/totp');
+                const res = await apiFetch('/api/totp');
                 const json = await res.json();
                 if (!json.success || !json.data) throw new Error(json.error || 'Failed to load OTP accounts');
                 totpAccountsCache = Array.isArray(json.data.accounts) ? json.data.accounts : [];
@@ -4509,7 +5051,7 @@ async fn index_html() -> Html<&'static str> {
 
         async function incrementSavedHotp(id) {
             try {
-                const res = await fetch(`/api/totp/${encodeURIComponent(id)}/increment`, {
+                const res = await apiFetch(`/api/totp/${encodeURIComponent(id)}/increment`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: '{}'
@@ -4524,7 +5066,7 @@ async fn index_html() -> Html<&'static str> {
 
         async function loadSavedOtpToBuilder(id) {
             try {
-                const res = await fetch(`/api/totp/${encodeURIComponent(id)}/export`);
+                const res = await apiFetch(`/api/totp/${encodeURIComponent(id)}/export`);
                 const json = await res.json();
                 if (!json.success || !json.data) throw new Error(json.error || 'Failed to load account');
                 const d = json.data;
@@ -4594,7 +5136,7 @@ async fn index_html() -> Html<&'static str> {
             const counter = Math.max(0, Math.floor(Number(document.getElementById('otpCounterInput').value || 0)));
 
             try {
-                const res = await fetch('/api/totp', {
+                const res = await apiFetch('/api/totp', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
@@ -4620,7 +5162,7 @@ async fn index_html() -> Html<&'static str> {
         async function deleteTotpAccount(id, label) {
             if (!confirm(t('totp.confirmDelete', { name: label }))) return;
             try {
-                const res = await fetch(`/api/totp/${encodeURIComponent(id)}`, { method: 'DELETE' });
+                const res = await apiFetch(`/api/totp/${encodeURIComponent(id)}`, { method: 'DELETE' });
                 const json = await res.json();
                 if (!json.success) throw new Error(json.error || 'Failed to delete TOTP account');
                 await loadTotpAccounts();
@@ -4642,15 +5184,7 @@ async fn index_html() -> Html<&'static str> {
             }
         }
 
-        // Init: resolve the stored language first so the first paint is already localized.
-        (async () => {
-            await loadSettings();
-            refreshTableLayout();
-            MOBILE_QUERY.addEventListener('change', () => requestAnimationFrame(() => refreshTableLayout()));
-            fetchStatus();
-            loadCredentials();
-            loadTotpAccounts();
-        })();
+        // Init: check Bearer token auth first before fetching protected data or starting pollers.
         let statusPollInterval = null;
         function startStatusPolling() {
             if (statusPollInterval) clearInterval(statusPollInterval);
@@ -4673,8 +5207,45 @@ async fn index_html() -> Html<&'static str> {
                 pendingPollInterval = null;
             }
         }
+
+        async function initDashboardAfterAuth() {
+            await loadSettings();
+            refreshTableLayout();
+            fetchStatus();
+            loadCredentials();
+            loadTotpAccounts();
+            loadApiTokenStatus();
+            startStatusPolling();
+            startPendingPolling();
+            startTotpTimer();
+        }
+
+        async function checkAuthAndInit() {
+            try {
+                const token = getStoredApiToken();
+                const headers = token ? { 'Authorization': `Bearer ${token}` } : {};
+                const res = await fetch('/api/auth/status', { headers });
+                const json = await res.json();
+                if (json.success && json.data && json.data.token_required) {
+                    apiTokenConfigured = true;
+                    if (!json.data.authenticated) {
+                        applyLanguage(currentLang);
+                        showTokenGate(token ? t('token.gate.invalid') : '');
+                        return;
+                    }
+                } else {
+                    apiTokenConfigured = false;
+                }
+            } catch (e) {
+                console.warn('auth status check failed', e);
+            }
+            hideTokenGate();
+            await initDashboardAfterAuth();
+        }
+
+        MOBILE_QUERY.addEventListener('change', () => requestAnimationFrame(() => refreshTableLayout()));
         document.addEventListener('visibilitychange', () => {
-            if (document.hidden) {
+            if (document.hidden || isTokenLocked) {
                 stopStatusPolling();
                 stopPendingPolling();
                 stopTotpTimer();
@@ -4687,9 +5258,7 @@ async fn index_html() -> Html<&'static str> {
                 startTotpTimer();
             }
         });
-        startStatusPolling();
-        startPendingPolling();
-        startTotpTimer();
+        checkAuthAndInit();
     </script>
 </body>
 </html>
@@ -4765,6 +5334,7 @@ mod tests {
             uhid_connected: Arc::new(AtomicBool::new(false)),
             unlimited_fps: false,
             port: 10209,
+            internal_api_token: None,
         }
     }
 
@@ -5850,5 +6420,217 @@ mod tests {
         assert!(html.contains(".totp-list::-webkit-scrollbar"));
         assert!(html.contains("position: absolute;"));
         assert!(html.contains("inset: 0;"));
+    }
+
+    async fn send_http_request_with_auth(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        body: &str,
+        auth_header: Option<&str>,
+    ) -> (String, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let auth_line = auth_header
+            .map(|h| format!("Authorization: {h}\r\n"))
+            .unwrap_or_default();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_line}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut response_bytes = Vec::new();
+        stream.read_to_end(&mut response_bytes).await.unwrap();
+        let sep = b"\r\n\r\n";
+        if let Some(pos) = response_bytes.windows(sep.len()).position(|w| w == sep) {
+            (
+                String::from_utf8_lossy(&response_bytes[..pos]).to_string(),
+                String::from_utf8_lossy(&response_bytes[pos + sep.len()..]).to_string(),
+            )
+        } else {
+            (
+                String::from_utf8_lossy(&response_bytes).to_string(),
+                String::new(),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn test_api_bearer_token_lifecycle_and_enforcement() {
+        let mut state = create_test_state();
+        let internal = "internal-desktop-gui-token-123".to_string();
+        state.internal_api_token = Some(internal.clone());
+        let app = create_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        // 1. Open mode when no token is stored in DB.
+        let (head, body) = send_http_request_with_auth(addr, "GET", "/api/auth/status", "", None).await;
+        assert!(head.contains("200 OK"), "{head}");
+        let st: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(st["data"]["token_required"], false);
+        assert_eq!(st["data"]["authenticated"], true);
+
+        let (head, body) = send_http_request_with_auth(addr, "GET", "/api/status", "", None).await;
+        assert!(head.contains("200 OK"), "{head}");
+        assert!(body.contains("\"api_token_configured\":false"), "{body}");
+
+        // 2. Configure bearer token in DB via API.
+        let (head, body) = send_http_request_with_auth(
+            addr,
+            "POST",
+            "/api/security/api-token",
+            r#"{"token":"my-secret-token-1"}"#,
+            None,
+        )
+        .await;
+        assert!(head.contains("200 OK"), "{head}");
+        let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(created["success"], true);
+        assert_eq!(created["data"]["enabled"], true);
+
+        // 3. Public routes remain accessible; protected routes require valid Bearer token.
+        let (head, _) = send_http_request_with_auth(addr, "GET", "/api/health", "", None).await;
+        assert!(head.contains("200 OK"), "{head}");
+
+        let (head, body) = send_http_request_with_auth(addr, "GET", "/api/auth/status", "", None).await;
+        assert!(head.contains("200 OK"), "{head}");
+        let st: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(st["data"]["token_required"], true);
+        assert_eq!(st["data"]["authenticated"], false);
+
+        let (head, _) = send_http_request_with_auth(addr, "GET", "/api/status", "", None).await;
+        assert!(head.contains("401 Unauthorized"), "{head}");
+        assert!(
+            head.to_ascii_lowercase().contains("www-authenticate: bearer"),
+            "{head}"
+        );
+
+        let (head, _) = send_http_request_with_auth(
+            addr,
+            "GET",
+            "/api/credentials",
+            "",
+            Some("Bearer wrong-token"),
+        )
+        .await;
+        assert!(head.contains("401 Unauthorized"), "{head}");
+
+        // Valid token (and case-insensitive Bearer scheme).
+        let (head, body) = send_http_request_with_auth(
+            addr,
+            "GET",
+            "/api/status",
+            "",
+            Some("bearer my-secret-token-1"),
+        )
+        .await;
+        assert!(head.contains("200 OK"), "{head}");
+        assert!(body.contains("\"api_token_configured\":true"), "{body}");
+
+        // Internal desktop GUI token is also accepted.
+        let (head, _) = send_http_request_with_auth(
+            addr,
+            "GET",
+            "/api/verify/pending",
+            "",
+            Some(&format!("Bearer {internal}")),
+        )
+        .await;
+        assert!(head.contains("200 OK"), "{head}");
+
+        // Generic settings endpoint must never leak hash/salt/updated_at.
+        let (head, body) = send_http_request_with_auth(
+            addr,
+            "GET",
+            "/api/settings",
+            "",
+            Some("Bearer my-secret-token-1"),
+        )
+        .await;
+        assert!(head.contains("200 OK"), "{head}");
+        assert!(!body.contains(crate::security::SETTING_API_TOKEN_HASH), "{body}");
+        assert!(!body.contains(crate::security::SETTING_API_TOKEN_SALT), "{body}");
+        assert!(
+            !body.contains(crate::security::SETTING_API_TOKEN_UPDATED_AT),
+            "{body}"
+        );
+
+        // 4. Token survives DB export/import.
+        let exported = state.db.export_data().unwrap();
+        let imported_db = Db::open(":memory:").unwrap();
+        imported_db.import_data(&exported).unwrap();
+        assert!(crate::security::is_api_bearer_token_configured(&imported_db).unwrap());
+        assert_eq!(
+            crate::security::check_api_bearer_token(
+                &imported_db,
+                Some("my-secret-token-1"),
+                None
+            )
+            .unwrap(),
+            crate::security::ApiAuthCheck::Valid
+        );
+        assert_eq!(
+            crate::security::check_api_bearer_token(&imported_db, Some("wrong"), None).unwrap(),
+            crate::security::ApiAuthCheck::Invalid
+        );
+
+        // 5. Rotate token -> old fails, new succeeds.
+        let (head, _) = send_http_request_with_auth(
+            addr,
+            "POST",
+            "/api/security/api-token",
+            r#"{"token":"my-secret-token-2"}"#,
+            Some("Bearer my-secret-token-1"),
+        )
+        .await;
+        assert!(head.contains("200 OK"), "{head}");
+        let (head, _) = send_http_request_with_auth(
+            addr,
+            "GET",
+            "/api/status",
+            "",
+            Some("Bearer my-secret-token-1"),
+        )
+        .await;
+        assert!(head.contains("401 Unauthorized"), "{head}");
+        let (head, _) = send_http_request_with_auth(
+            addr,
+            "GET",
+            "/api/status",
+            "",
+            Some("Bearer my-secret-token-2"),
+        )
+        .await;
+        assert!(head.contains("200 OK"), "{head}");
+
+        // 6. Remove token -> back to open mode.
+        let (head, _) = send_http_request_with_auth(
+            addr,
+            "DELETE",
+            "/api/security/api-token",
+            "",
+            Some("Bearer my-secret-token-2"),
+        )
+        .await;
+        assert!(head.contains("200 OK"), "{head}");
+        let (head, body) = send_http_request_with_auth(addr, "GET", "/api/auth/status", "", None).await;
+        assert!(head.contains("200 OK"), "{head}");
+        let st: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(st["data"]["token_required"], false);
+        assert_eq!(st["data"]["authenticated"], true);
+
+        // 7. Web UI contains token gate & management hooks.
+        let html = index_html().await.0;
+        assert!(html.contains(r#"id="tokenGateModal""#));
+        assert!(html.contains("function apiFetch("));
+        assert!(html.contains("function submitApiToken()"));
+        assert!(html.contains("function removeApiToken()"));
+        assert!(html.contains("function lockWebSession()"));
+
+        server.abort();
     }
 }

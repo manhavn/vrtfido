@@ -7,6 +7,204 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
+pub const SETTING_API_TOKEN_HASH: &str = "api.bearer_token_hash";
+pub const SETTING_API_TOKEN_SALT: &str = "api.bearer_token_salt";
+pub const SETTING_API_TOKEN_UPDATED_AT: &str = "api.bearer_token_updated_at";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiAuthCheck {
+    NotRequired,
+    Valid,
+    Invalid,
+}
+
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub fn generate_random_token_hex(byte_len: usize) -> String {
+    (0..byte_len)
+        .map(|_| format!("{:02x}", rand::random::<u8>()))
+        .collect()
+}
+
+pub fn generate_api_bearer_token() -> String {
+    use base64::Engine as _;
+    let mut bytes = [0u8; 32];
+    for b in &mut bytes {
+        *b = rand::random::<u8>();
+    }
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+pub fn reset_api_bearer_token(db: &Db) -> Result<String, String> {
+    let new_token = generate_api_bearer_token();
+    let salt = generate_random_token_hex(16);
+    let hash = hash_api_bearer_token(&new_token, &salt);
+    let now = crate::db::timestamp_at(chrono::Duration::zero());
+    db.set_app_setting(SETTING_API_TOKEN_SALT, &salt)
+        .map_err(|e| format!("Failed to save API token salt: {e}"))?;
+    db.set_app_setting(SETTING_API_TOKEN_HASH, &hash)
+        .map_err(|e| format!("Failed to save API token hash: {e}"))?;
+    db.set_app_setting(SETTING_API_TOKEN_UPDATED_AT, &now)
+        .map_err(|e| format!("Failed to save API token timestamp: {e}"))?;
+    db.log_auth(
+        None,
+        "SYSTEM",
+        "ApiTokenReset",
+        "SUCCESS",
+        "BEARER_TOKEN",
+        Some("Reset API Bearer token to a new random token"),
+    );
+    Ok(new_token)
+}
+
+pub fn validate_api_bearer_token(token: &str) -> Result<String, &'static str> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return Err("API Bearer token must not be empty");
+    }
+    if trimmed.len() > 512 {
+        return Err("API Bearer token must not exceed 512 bytes");
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("API Bearer token must not contain control characters");
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn hash_api_bearer_token(token: &str, salt: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(salt.as_bytes());
+    hasher.update(b":");
+    hasher.update(token.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+pub fn is_api_bearer_token_configured(db: &Db) -> crate::db::Result<bool> {
+    let settings = db.get_app_settings()?;
+    let hash = settings
+        .iter()
+        .find(|(k, _)| k == SETTING_API_TOKEN_HASH)
+        .map(|(_, v)| v.trim())
+        .unwrap_or("");
+    let salt = settings
+        .iter()
+        .find(|(k, _)| k == SETTING_API_TOKEN_SALT)
+        .map(|(_, v)| v.trim())
+        .unwrap_or("");
+    Ok(!hash.is_empty() && !salt.is_empty())
+}
+
+pub fn api_bearer_token_updated_at(db: &Db) -> crate::db::Result<Option<String>> {
+    let settings = db.get_app_settings()?;
+    let hash = settings
+        .iter()
+        .find(|(k, _)| k == SETTING_API_TOKEN_HASH)
+        .map(|(_, v)| v.trim())
+        .unwrap_or("");
+    let salt = settings
+        .iter()
+        .find(|(k, _)| k == SETTING_API_TOKEN_SALT)
+        .map(|(_, v)| v.trim())
+        .unwrap_or("");
+    if hash.is_empty() || salt.is_empty() {
+        return Ok(None);
+    }
+    let updated = settings
+        .iter()
+        .find(|(k, _)| k == SETTING_API_TOKEN_UPDATED_AT)
+        .map(|(_, v)| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    Ok(updated)
+}
+
+pub fn set_api_bearer_token(db: &Db, raw_token: &str) -> Result<(), String> {
+    let token = validate_api_bearer_token(raw_token)?;
+    let salt = generate_random_token_hex(16);
+    let hash = hash_api_bearer_token(&token, &salt);
+    let now = crate::db::timestamp_at(chrono::Duration::zero());
+    db.set_app_setting(SETTING_API_TOKEN_SALT, &salt)
+        .map_err(|e| format!("Failed to save API token salt: {e}"))?;
+    db.set_app_setting(SETTING_API_TOKEN_HASH, &hash)
+        .map_err(|e| format!("Failed to save API token hash: {e}"))?;
+    db.set_app_setting(SETTING_API_TOKEN_UPDATED_AT, &now)
+        .map_err(|e| format!("Failed to save API token timestamp: {e}"))?;
+    db.log_auth(
+        None,
+        "SYSTEM",
+        "ApiTokenSet",
+        "SUCCESS",
+        "BEARER_TOKEN",
+        Some("Configured API Bearer token"),
+    );
+    Ok(())
+}
+
+pub fn clear_api_bearer_token(db: &Db) -> Result<(), String> {
+    let now = crate::db::timestamp_at(chrono::Duration::zero());
+    db.set_app_setting(SETTING_API_TOKEN_HASH, "")
+        .map_err(|e| format!("Failed to clear API token hash: {e}"))?;
+    db.set_app_setting(SETTING_API_TOKEN_SALT, "")
+        .map_err(|e| format!("Failed to clear API token salt: {e}"))?;
+    db.set_app_setting(SETTING_API_TOKEN_UPDATED_AT, &now)
+        .map_err(|e| format!("Failed to update API token timestamp: {e}"))?;
+    db.log_auth(
+        None,
+        "SYSTEM",
+        "ApiTokenRemoved",
+        "SUCCESS",
+        "BEARER_TOKEN",
+        Some("Removed API Bearer token"),
+    );
+    Ok(())
+}
+
+pub fn check_api_bearer_token(
+    db: &Db,
+    candidate: Option<&str>,
+    internal_token: Option<&str>,
+) -> crate::db::Result<ApiAuthCheck> {
+    let settings = db.get_app_settings()?;
+    let stored_hash = settings
+        .iter()
+        .find(|(k, _)| k == SETTING_API_TOKEN_HASH)
+        .map(|(_, v)| v.trim())
+        .unwrap_or("");
+    let stored_salt = settings
+        .iter()
+        .find(|(k, _)| k == SETTING_API_TOKEN_SALT)
+        .map(|(_, v)| v.trim())
+        .unwrap_or("");
+    if stored_hash.is_empty() || stored_salt.is_empty() {
+        return Ok(ApiAuthCheck::NotRequired);
+    }
+
+    let Some(raw_candidate) = candidate.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(ApiAuthCheck::Invalid);
+    };
+
+    if let Some(internal) = internal_token.map(str::trim).filter(|s| !s.is_empty()) {
+        if constant_time_eq(raw_candidate.as_bytes(), internal.as_bytes()) {
+            return Ok(ApiAuthCheck::Valid);
+        }
+    }
+
+    let computed = hash_api_bearer_token(raw_candidate, stored_salt);
+    if constant_time_eq(computed.as_bytes(), stored_hash.as_bytes()) {
+        Ok(ApiAuthCheck::Valid)
+    } else {
+        Ok(ApiAuthCheck::Invalid)
+    }
+}
+
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BiometricModality {
     Fingerprint,

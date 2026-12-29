@@ -665,14 +665,23 @@ pub fn filter_retained_args(raw_args: &[String]) -> Vec<String> {
             i += 1;
             continue;
         }
-        if matches!(arg.as_str(), "--export" | "--import") {
+        if matches!(arg.as_str(), "--export" | "--import" | "--api-token" | "--set-api-token") {
             i += 1;
             if i < clean.len() && !clean[i].starts_with('-') {
                 i += 1;
             }
             continue;
         }
-        if arg.starts_with("--export=") || arg.starts_with("--import=") {
+        if arg == "--clear-api-token"
+            || matches!(
+                arg.as_str(),
+                "--reset-password" | "--reset-api-token" | "reset-password" | "reset-api-token"
+            )
+            || arg.starts_with("--export=")
+            || arg.starts_with("--import=")
+            || arg.starts_with("--api-token=")
+            || arg.starts_with("--set-api-token=")
+        {
             i += 1;
             continue;
         }
@@ -998,6 +1007,27 @@ mod tests {
                 r#"C:\Program Files\VrtFido\settings.json"#.to_string(),
                 "--daemon".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn test_filter_retained_args_strips_api_bearer_token_flags() {
+        let args = vec![
+            "--port".to_string(),
+            "10209".to_string(),
+            "--api-token".to_string(),
+            "secret-1".to_string(),
+            "--set-api-token=secret-2".to_string(),
+            "--clear-api-token".to_string(),
+            "--reset-password".to_string(),
+            "--reset-api-token".to_string(),
+            "reset-password".to_string(),
+            "reset-api-token".to_string(),
+            "--debug".to_string(),
+        ];
+        assert_eq!(
+            filter_retained_args(&args),
+            vec!["--port".to_string(), "10209".to_string(), "--debug".to_string()]
         );
     }
 }

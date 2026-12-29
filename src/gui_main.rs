@@ -9,7 +9,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
 
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("Usage: vrtfido-gui [--host <HOST>] [--port <PORT>] [--no-tray] [--once]");
+        println!("Usage: vrtfido-gui [--host <HOST>] [--port <PORT>] [--api-token <TOKEN>] [--no-tray] [--once]");
         println!();
         println!("Renders the VrtFido verification window and drives it through the daemon's");
         println!("local API (default 127.0.0.1:10209). The daemon starts this client itself,");
@@ -26,6 +26,9 @@ fn main() {
     let port = value_of(&args, "--port")
         .and_then(|value| value.parse::<u16>().ok())
         .unwrap_or(10209);
+    if let Some(token) = value_of(&args, "--api-token") {
+        std::env::set_var("VRTFIDO_API_TOKEN", token);
+    }
     // The daemon owns the system tray on Linux, so the flag only reaches this process on the
     // platforms whose tray icon lives in the window (see `src/gui.rs`).
     let tray = !args.iter().any(|a| a == "--no-tray");

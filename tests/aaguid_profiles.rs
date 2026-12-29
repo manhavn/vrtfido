@@ -50,6 +50,7 @@ async fn web_cms_aaguid_profile_lifecycle_persists_in_db_and_export() {
         uhid_connected: Arc::new(AtomicBool::new(false)),
         unlimited_fps: false,
         port: 10209,
+        internal_api_token: None,
     };
 
     let app = web::create_router(state);

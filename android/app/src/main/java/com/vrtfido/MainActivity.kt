@@ -1,6 +1,8 @@
 package com.vrtfido
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -13,6 +15,8 @@ import android.os.PowerManager
 import android.provider.Settings
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import android.text.InputType
+import android.util.Base64
+import java.security.SecureRandom
 import android.widget.EditText
 import android.widget.ImageButton
 import android.widget.TextView
@@ -61,6 +65,12 @@ class MainActivity : AppCompatActivity() {
      */
     private var dbTypeValue: String = ""
     private lateinit var editAuthToken: EditText
+    private lateinit var editApiBearerToken: EditText
+    private lateinit var btnToggleApiBearerToken: ImageButton
+    private lateinit var btnGenerateApiToken: MaterialButton
+    private lateinit var btnCopyApiToken: MaterialButton
+    private lateinit var btnSaveApiToken: MaterialButton
+    private lateinit var btnResetApiToken: MaterialButton
     private lateinit var checkDebug: MaterialCheckBox
     private lateinit var btnLangEn: MaterialButton
     private lateinit var btnLangVi: MaterialButton
@@ -120,6 +130,12 @@ class MainActivity : AppCompatActivity() {
         editDbType.setOnClickListener { showDbTypePicker() }
         layoutDbType.setEndIconOnClickListener { showDbTypePicker() }
         editAuthToken = findViewById(R.id.edit_auth_token)
+        editApiBearerToken = findViewById(R.id.edit_api_bearer_token)
+        btnToggleApiBearerToken = findViewById(R.id.btn_toggle_api_bearer_token)
+        btnGenerateApiToken = findViewById(R.id.btn_generate_api_token)
+        btnCopyApiToken = findViewById(R.id.btn_copy_api_token)
+        btnSaveApiToken = findViewById(R.id.btn_save_api_token)
+        btnResetApiToken = findViewById(R.id.btn_reset_api_token)
         checkDebug = findViewById(R.id.check_debug)
         btnLangEn = findViewById(R.id.btn_lang_en)
         btnLangVi = findViewById(R.id.btn_lang_vi)
@@ -134,6 +150,7 @@ class MainActivity : AppCompatActivity() {
             editDatabase.setText(binding.database)
             showDbType(binding.dbType)
             editAuthToken.setText(binding.authToken)
+            editApiBearerToken.setText(binding.apiBearerToken)
             checkDebug.isChecked = binding.debugMode
             currentLanguage = binding.language
         }
@@ -148,6 +165,11 @@ class MainActivity : AppCompatActivity() {
         btnLangVi.setOnClickListener { changeLanguage("vi") }
 
         btnToggleDatabase.setOnClickListener { toggleDatabaseVisibility() }
+        btnToggleApiBearerToken.setOnClickListener { toggleApiBearerTokenVisibility() }
+        btnGenerateApiToken.setOnClickListener { generateApiBearerToken() }
+        btnCopyApiToken.setOnClickListener { copyApiBearerToken() }
+        btnSaveApiToken.setOnClickListener { saveApiBearerToken() }
+        btnResetApiToken.setOnClickListener { confirmResetApiBearerToken() }
 
         switchService.setOnCheckedChangeListener { _, checked -> toggleDaemon(checked) }
         switchAuthenticator.setOnCheckedChangeListener { _, checked -> toggleAuthenticator(checked) }
@@ -241,6 +263,195 @@ class MainActivity : AppCompatActivity() {
             if (reveal) R.string.database_toggle_hide else R.string.database_toggle_show
         )
         editDatabase.setSelection(caret.coerceAtMost(editDatabase.text.length))
+    }
+
+    private fun toggleApiBearerTokenVisibility(forceReveal: Boolean? = null) {
+        val visible =
+            (editApiBearerToken.inputType and InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD) ==
+                InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        val reveal = forceReveal ?: !visible
+        val caret = editApiBearerToken.selectionEnd.coerceAtLeast(0)
+        val variation = if (reveal) {
+            InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        } else {
+            InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        editApiBearerToken.inputType =
+            InputType.TYPE_CLASS_TEXT or variation or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        btnToggleApiBearerToken.setImageResource(if (reveal) R.drawable.ic_eye_off else R.drawable.ic_eye)
+        btnToggleApiBearerToken.contentDescription = getString(
+            if (reveal) R.string.api_bearer_token_toggle_hide else R.string.api_bearer_token_toggle_show
+        )
+        editApiBearerToken.setSelection(caret.coerceAtMost(editApiBearerToken.text.length))
+    }
+
+    private fun newRandomBearerToken(): String {
+        val bytes = ByteArray(32)
+        SecureRandom().nextBytes(bytes)
+        return Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
+    }
+
+    private fun generateApiBearerToken() {
+        val token = newRandomBearerToken()
+        editApiBearerToken.setText(token)
+        toggleApiBearerTokenVisibility(forceReveal = true)
+    }
+
+    private fun confirmResetApiBearerToken() {
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.api_bearer_token_reset_dialog_title)
+            .setMessage(R.string.api_bearer_token_reset_dialog_message)
+            .setPositiveButton(R.string.api_bearer_token_reset_confirm) { _, _ ->
+                performResetApiBearerToken()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun performResetApiBearerToken() {
+        if (!VrtfidoService.isRunning) {
+            val newToken = newRandomBearerToken()
+            ServerSettings.saveApiBearerToken(this, newToken, queueDbSync = true)
+            editApiBearerToken.setText(newToken)
+            toggleApiBearerTokenVisibility(forceReveal = true)
+            showNewTokenDialog(newToken, appliedImmediately = false)
+            return
+        }
+
+        btnResetApiToken.isEnabled = false
+        activityScope.launch {
+            try {
+                val nativeResult = withContext(Dispatchers.IO) {
+                    VrtfidoService.resetApiBearerTokenInRunningDaemon()
+                }
+                if (nativeResult.isSuccess) {
+                    val newToken = nativeResult.getOrThrow()
+                    ServerSettings.saveApiBearerToken(this@MainActivity, newToken, queueDbSync = false)
+                    editApiBearerToken.setText(newToken)
+                    toggleApiBearerTokenVisibility(forceReveal = true)
+                    refreshAuthenticatorSwitch()
+                    syncSettingsWithServer(ServerSettings.load(this@MainActivity))
+                    showNewTokenDialog(newToken, appliedImmediately = true)
+                } else {
+                    val err = nativeResult.exceptionOrNull()
+                    if (err is UnsatisfiedLinkError) {
+                        val fallbackToken = newRandomBearerToken()
+                        val httpRes = withContext(Dispatchers.IO) {
+                            VrtfidoClient.setApiBearerToken(this@MainActivity, fallbackToken)
+                        }
+                        val applied = httpRes.isSuccess
+                        ServerSettings.saveApiBearerToken(
+                            this@MainActivity,
+                            fallbackToken,
+                            queueDbSync = !applied
+                        )
+                        editApiBearerToken.setText(fallbackToken)
+                        toggleApiBearerTokenVisibility(forceReveal = true)
+                        if (applied) {
+                            refreshAuthenticatorSwitch()
+                            syncSettingsWithServer(ServerSettings.load(this@MainActivity))
+                        }
+                        showNewTokenDialog(fallbackToken, appliedImmediately = applied)
+                    } else {
+                        toast(
+                            getString(
+                                R.string.api_bearer_token_reset_failed,
+                                err?.message ?: "error"
+                            )
+                        )
+                    }
+                }
+            } finally {
+                btnResetApiToken.isEnabled = true
+            }
+        }
+    }
+
+    private fun showNewTokenDialog(token: String, appliedImmediately: Boolean) {
+        val statusText = getString(
+            if (appliedImmediately) R.string.api_bearer_token_reset_result_applied
+            else R.string.api_bearer_token_reset_result_pending
+        )
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.api_bearer_token_reset_result_title)
+            .setMessage("$statusText\n\n$token")
+            .setPositiveButton(R.string.api_bearer_token_copy) { _, _ ->
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("VrtFido API Bearer Token", token))
+                toast(getString(R.string.api_bearer_token_copied))
+            }
+            .setNegativeButton(android.R.string.ok, null)
+            .show()
+    }
+
+    private fun copyApiBearerToken() {
+        val token = editApiBearerToken.text.toString().trim()
+        if (token.isEmpty()) return
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("VrtFido API Bearer Token", token))
+        toast(getString(R.string.api_bearer_token_copied))
+    }
+
+    private fun saveApiBearerToken() {
+        val token = editApiBearerToken.text.toString().trim()
+        if (token.any { it.isISOControl() }) {
+            toast(getString(R.string.api_bearer_token_invalid))
+            return
+        }
+        if (!VrtfidoService.isRunning) {
+            ServerSettings.saveApiBearerToken(this, token, queueDbSync = true)
+            toast(
+                getString(
+                    if (token.isEmpty()) R.string.api_bearer_token_clear_pending
+                    else R.string.api_bearer_token_saved_pending
+                )
+            )
+            return
+        }
+        btnSaveApiToken.isEnabled = false
+        activityScope.launch {
+            try {
+                if (token.isEmpty()) {
+                    val result = withContext(Dispatchers.IO) {
+                        VrtfidoClient.clearApiBearerToken(this@MainActivity)
+                    }
+                    if (result.isSuccess) {
+                        ServerSettings.saveApiBearerToken(this@MainActivity, "", queueDbSync = false)
+                        toast(getString(R.string.api_bearer_token_cleared))
+                    } else {
+                        toast(getString(R.string.api_bearer_token_save_failed, result.exceptionOrNull()?.message ?: "error"))
+                    }
+                } else {
+                    val status = withContext(Dispatchers.IO) {
+                        VrtfidoClient.getAuthStatus(this@MainActivity, tokenOverride = token)
+                    }
+                    if (status?.tokenRequired == true && status.authenticated) {
+                        ServerSettings.saveApiBearerToken(this@MainActivity, token, queueDbSync = false)
+                        refreshAuthenticatorSwitch()
+                        syncSettingsWithServer(ServerSettings.load(this@MainActivity))
+                        toast(getString(R.string.api_bearer_token_saved))
+                    } else {
+                        val result = withContext(Dispatchers.IO) {
+                            VrtfidoClient.setApiBearerToken(this@MainActivity, token)
+                        }
+                        if (result.isSuccess) {
+                            ServerSettings.saveApiBearerToken(this@MainActivity, token, queueDbSync = false)
+                            refreshAuthenticatorSwitch()
+                            toast(getString(R.string.api_bearer_token_saved))
+                        } else {
+                            toast(
+                                getString(
+                                    R.string.api_bearer_token_save_failed,
+                                    result.exceptionOrNull()?.message ?: "error"
+                                )
+                            )
+                        }
+                    }
+                }
+            } finally {
+                btnSaveApiToken.isEnabled = true
+            }
+        }
     }
 
     /**
@@ -367,22 +578,28 @@ class MainActivity : AppCompatActivity() {
                 switchService.setOnCheckedChangeListener { _, value -> toggleDaemon(value) }
                 return
             }
+            val previousBinding = ServerSettings.load(this)
+            val apiBearerToken = editApiBearerToken.text.toString().trim()
             val binding = ServerBinding(
                 host = host,
                 port = port,
                 database = database,
                 dbType = dbTypeValue,
                 authToken = editAuthToken.text.toString().trim(),
+                apiBearerToken = apiBearerToken,
                 debugMode = checkDebug.isChecked,
                 // Kept from the stored configuration: the phone has no USB sensor, so the
                 // fingerprint mode is managed from the Web CMS.
-                unlimitedFingerprints = ServerSettings.load(this).unlimitedFingerprints,
+                unlimitedFingerprints = previousBinding.unlimitedFingerprints,
                 language = currentLanguage,
-                aaguidProfile = ServerSettings.load(this).aaguidProfile,
+                aaguidProfile = previousBinding.aaguidProfile,
                 daemonRunning = true,
                 configured = true
             )
             ServerSettings.save(this, binding)
+            if (apiBearerToken != previousBinding.apiBearerToken) {
+                ServerSettings.saveApiBearerToken(this, apiBearerToken, queueDbSync = true)
+            }
             startRequested = true
             editHost.isEnabled = false
             editPort.isEnabled = false
